@@ -84,7 +84,7 @@ try {
     await client.getByRole("button", { name: "К отправке · 1", exact: true }).waitFor();
     await summary(client);
     const send = client.getByRole("dialog")
-      .getByRole("button", { name: "Подтверждаю отправку", exact: true });
+      .getByRole("button", { name: /^Отправить \d+ решени[еяй]$/, exact: true });
     const counts = () => f.rows(`SELECT (SELECT count(*) FROM approval_packages) AS packages,
       (SELECT count(*) FROM review_notifications) AS notifications,
       (SELECT count(*) FROM review_events WHERE type='approved') AS decisions`)[0];

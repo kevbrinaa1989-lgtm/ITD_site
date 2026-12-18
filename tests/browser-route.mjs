@@ -207,10 +207,8 @@ try {
         });
     }
     await signIn("studio@example.test");
-    await page
-      .locator("#workspace-task-queue .workspace-task-card")
-      .first()
-      .waitFor();
+    await page.locator('#panel-workspace[data-ready="true"]').waitFor();
+    assert.ok((await page.locator('#workspace-task-queue').innerText()).trim());
     await capture("admin");
     for (const section of [
       "projects",
@@ -243,21 +241,17 @@ try {
       await capture(section);
     }
     await openProject(page, project.id, { client: true });
-    await openFiles(page, "result", { album: true, stageIndex: 3 });
-    await page.locator(".album-hero-media img").waitFor();
-    await page.waitForFunction(
-      () => document.querySelector(".album-hero-media img")?.naturalWidth > 0,
-    );
-    const firstImage = await page
-      .locator(".album-hero-media img")
-      .getAttribute("alt");
-    await page.locator(".album-next").click();
-    assert.notEqual(
-      await page.locator(".album-hero-media img").getAttribute("alt"),
-      firstImage,
-    );
-    await page.locator(".album-prev").click();
+    await openFiles(page, "result", { stageIndex: 3 });
+    await page.locator(".library-material .gallery-open").first().click();
+    const photos = page.locator("dialog.file-viewer");
+    await photos.getByRole("heading", { name: current.name, exact: true }).waitFor();
+    await photos.getByRole("button", { name: "Следующее фото" }).click();
+    await photos.getByRole("heading", { name: second.name, exact: true }).waitFor();
+    await photos.getByRole("button", { name: "Предыдущее фото" }).click();
+    await photos.getByRole("heading", { name: current.name, exact: true }).waitFor();
+    await photos.locator(".viewer-content img").waitFor();
     await capture("gallery");
+    await photos.getByRole("button", { name: "Закрыть" }).click();
     await page.locator("#tab-review").click();
     await queue(page);
     await page
@@ -277,7 +271,7 @@ try {
       await closeNotes(page);
       if (existingText) await editDraftRemark(page, existingText);
       else await button(page, "Нужны правки").click();
-      return page.getByRole("dialog").getByLabel("Текст замечания");
+      return page.getByRole("dialog").getByLabel("Что нужно изменить?");
     };
     const failDraft = "**/api/approval-center/projects/*/stages/*/draft";
     await page.route(failDraft, (r) =>
@@ -289,7 +283,8 @@ try {
     );
     await (await currentRemark(previousRemark)).fill(draftText);
     await button(page.getByRole("dialog"), "Закрыть").click();
-    await page.getByText("Не удалось сохранить", { exact: true }).waitFor();
+    await page.getByRole("dialog").waitFor({ state: "hidden" });
+    await page.locator(".ac-save").getByText("Не удалось сохранить", { exact: true }).waitFor();
     assert.equal(await (await currentRemark()).inputValue(), draftText);
     await button(page.getByRole("dialog"), "Закрыть").click();
     await page.unroute(failDraft);
@@ -367,12 +362,8 @@ try {
     );
     page.on("dialog", (d) => d.accept());
     await page.reload();
-    await openProject(page, project.id, { client: true });
-    await page.locator("#tab-review").click();
-    await page.getByText("В этом разделе ещё нет материалов для согласования.", { exact: true }).waitFor();
-    const scope = page.locator(".ac-stage select");
-    assert.equal(await scope.locator("option:checked").textContent(), "Рабочая документация");
-    await scope.selectOption(String(project.stage.id));
+    await page.locator(".ac-stage select").waitFor();
+    assert.equal(await page.locator(".ac-stage select").inputValue(),String(project.stage.id));
     await page.locator(".ac-view-heading").waitFor();
     assert.equal(await (await currentRemark()).inputValue(), draftText);
     await button(page.getByRole("dialog"), "Закрыть").click();
@@ -391,7 +382,7 @@ try {
       width,
       admin: true,
       client: true,
-      album: true,
+      stagePhotos: true,
       formats: true,
       drafts: true,
       persistence: true,
@@ -399,7 +390,7 @@ try {
       noExternalRequests: true,
     });
     console.log(
-      `Route ${width}px: admin/client sections, album, selected PDF/image version, mobile actions/discussion, failed/successful comments, per-version drafts and reload persistence PASS`,
+      `Route ${width}px: admin/client sections, stage photos, selected PDF/image version, mobile actions/discussion, failed/successful comments, per-version drafts and reload persistence PASS`,
     );
     await context.close();
   }

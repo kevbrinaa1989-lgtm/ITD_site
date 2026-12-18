@@ -20,17 +20,16 @@
   const client = () => hooks?.getUser()?.role === "client";
   const valid = (generation, user) =>
     generation === epoch && client() && hooks.getUser() === user;
-  function reviewMaterials() {
-    return hooks.getProjects().flatMap((project) => {
+  function reviewMaterials(projects = hooks.getProjects()) {
+    return projects.flatMap((project) => {
       const entries = window.ITDProjectFiles.entries(project);
-      return window.ITDProjectFiles.select(entries, { category: "result", sort: "oldest" })
+      return window.ITDProjectFiles.select(entries, { sort: "oldest" })
         .filter((entry) => entry.file.review?.isCurrent)
         .map((entry) => ({ ...entry, project }));
     });
   }
   const waitingForDecision = (item) =>
-    window.ITDUI.active(item.project) &&
-    (item.status === "pending_approval" || item.file.review.canApproveAfterCorrection);
+    window.ITDUI.awaitsMaterialDecision(item.project, item.file);
   const sentDecision = (file) => file.review.lastDecision;
   function previousReturn(item) {
     const previous = item.versions.find((f) =>
@@ -121,9 +120,9 @@
     const copy = node("div");
     const actions = node("div", undefined, "client-decision-actions");
     const history = reviewView === "history";
-    const decision = history ? sentDecision(file) : file.review.status;
+    const decision = history ? sentDecision(file) : item.status;
     const original = decision === "pending_approval" ? previousReturn(item) : null;
-    const ready = !history && file.review.canApproveAfterCorrection;
+    const ready = !history && (file.review.canApproveAfterCorrection || file.review.correctionsConfirmed);
     const events = history ? file.review.decisionHistory || [] : [];
     let state;
     if (ready) state = "Исправления приняты · Можно согласовать";
@@ -138,6 +137,8 @@
       node("p", events.length > 1 ? `Версия ${file.review.versionNumber}` :
         `Версия ${file.review.versionNumber} · ${state}`, "client-decision-state"),
     );
+    if (history && item.versions.length > 1)
+      copy.append(node("p", `${file.review.isCurrent ? "Актуальная" : "Архивная"} · ${file.name}`, "client-decision-context"));
     if (events.length > 1) {
       const list = node("ol", undefined, "client-decision-state");
       list.setAttribute("aria-label", `История решений по версии ${file.review.versionNumber}`);
@@ -148,7 +149,7 @@
     }
     card.dataset.materialId = file.review.materialId;
     card.dataset.versionId = file.review.versionId;
-    if (decision === "changes_requested") {
+    if (decision === "changes_requested" || ready) {
       const next = item.versions.find((v) => v.review.versionNumber === file.review.versionNumber + 1);
       if (ready) actions.append(materialButton(item, file, "Перейти к согласованию", "viewer"));
       actions.append(materialButton(item, file, next ?
@@ -176,12 +177,18 @@
     copy.append(node("p", "Ждёт вашего решения", "client-next-label"),
       node("h2", item.title),
       node("p", `${item.stage?.title || "Без этапа"} · Версия ${item.file.review.versionNumber}`, "client-decision-context"));
-    const ready = item.file.review.canApproveAfterCorrection;
+    const ready = item.file.review.canApproveAfterCorrection || item.file.review.correctionsConfirmed;
     const corrected = !ready && previousReturn(item);
     section.append(copy, materialButton(item, item.file,
       ready ? "Перейти к согласованию" : corrected ? "Проверить исправления" : "Посмотреть и решить",
       corrected ? "notes" : "viewer", "primary"));
     return section;
+  }
+  function projectDecision(project, stageId, waiting = reviewMaterials([project]).filter(waitingForDecision)) {
+    const selected = window.ITDProjectState.selectedStage(project.stages, stageId);
+    const forProject = waiting.filter((item) => item.project.id === project.id);
+    const item = forProject.find((item) => item.file.stageId === (selected?.id ?? null)) || forProject[0];
+    return item ? homeDecision(item) : null;
   }
   function heading(host, title, subtitle) {
     host.replaceChildren(node("h1", title));
@@ -261,17 +268,15 @@
     if (project) {
       const header = node("div", undefined, "route-home-heading"),
         copy = node("div", undefined, "client-home-intro");
-      const selected = window.ITDProjectState.selectedStage(project.stages, viewedStages.get(project.id));
-      const projectWaiting = waiting.filter((item) => item.project.id === project.id);
-      const featured = projectWaiting.find((item) => item.file.stageId === (selected?.id ?? null)) || projectWaiting[0];
+      const featured = projectDecision(project, viewedStages.get(project.id), waiting);
       const name = node("div", undefined, "client-project-name");
       const title = node("h1", project.title);
       title.title = project.title;
       name.append(title, node("p", project.status, "badge"));
       copy.append(node("p", "Ваш проект", "eyebrow"), name);
-      if (featured) copy.append(homeDecision(featured));
+      if (featured) copy.append(featured);
       else if (window.ITDUI.active(project))
-        copy.append(node("p", "Сейчас от вас не требуется решений.", "client-decision-context"));
+        copy.append(node("p", "Сейчас нет материалов, ожидающих вашего решения.", "client-decision-context"));
       header.append(copy, window.ITDUI.progress(project));
       host.append(header);
       if (projects.length > 1)
@@ -282,18 +287,11 @@
         );
       host.append(
         window.ITDUI.journey(project, {
-          featuredMaterialId: featured?.file.review.materialId,
           openStage: (id) => {
             viewedStages.set(project.id, id);
             renderHome();
           },
           openTab: (tab, options) => hooks.openProject(project.id, { ...options, tab }),
-          openMaterial: (file) =>
-            hooks.openMaterial(
-              project.id,
-              file.review.materialId,
-              file.review.versionId,
-            ),
         }, viewedStages.get(project.id)),
       );
       if (waiting.length > 1)
@@ -484,5 +482,5 @@
       }
     });
   }
-  window.ITDClientWorkspace = { init, render, onTab, reset };
+  window.ITDClientWorkspace = { init, render, onTab, reset, projectDecision };
 })();

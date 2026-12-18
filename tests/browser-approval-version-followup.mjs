@@ -34,7 +34,7 @@ try {
   }
   async function submit(page) {
     await summary(page);
-    await button(page.getByRole("dialog"), "Подтверждаю отправку").click();
+    await button(page.getByRole("dialog", { name: "К отправке", exact: true }), /^Отправить \d+ решени[еяй]$/).click();
     await page.getByText(/Пакет принят/).waitFor();
   }
   async function checkDownload(page, link, file, bytes) {
@@ -78,7 +78,7 @@ try {
     if (request.method() === "POST" && new URL(request.url()).pathname === `/api/projects/${project.id}/files`) uploads++;
   });
   const row = material => admin.locator(`.ac-material[data-material-id="${material.id}"]`);
-  const form = admin.getByRole("dialog");
+  const form = admin.getByRole("dialog", { name: "Отправить исправленную версию", exact: true });
   const newName = "Скан обмеров коридора.jpg";
   await button(admin, "Открыть замечания").click();
   await button(admin, "Загрузить исправленную версию").click();
@@ -87,11 +87,17 @@ try {
   await form.getByRole("radio", { name: "Исправлено", exact: true }).check();
   await form.getByLabel("Что исправлено", { exact: true }).fill("Приложен скан обмеров.");
   await shot(admin, "version-format-desktop");
-  await button(form, "Отправить новую версию").evaluate(b => { b.click(); b.click(); });
+  await button(form, /^Отправить версию \d+ клиенту · .+$/).evaluate(b => { b.click(); b.click(); });
   await form.waitFor({ state: "hidden" });
   await admin.locator(".ac-sheet img").waitFor();
   await row(plan).getByText("Ожидает проверки клиента", { exact: true }).waitFor();
-  await admin.locator(".ac-view-heading").getByText(newName, { exact: false }).waitFor();
+  // The version menu also lists filenames. Check the visible control for the opened file.
+  async function checkOpenedFile(name) {
+    const file = button(admin.locator(".ac-view-heading"), `Полное имя файла: ${name}`);
+    await file.waitFor({ state: "visible" });
+    assert.equal(await file.textContent(), name);
+  }
+  await checkOpenedFile(newName);
   const revised = (await state()).materials[0], current = revised.currentVersion;
   assert.deepEqual(revised.versions.map(v => v.id), [old.id, current.id]);
   assert.equal(revised.id, plan.id);
@@ -122,17 +128,18 @@ try {
   const revisedPdf = Buffer.from(await drawing("План мебели", 2, true, 2), "base64");
   const pdfName = "План мебели с размерами.pdf";
   await form.getByLabel("Файл новой версии").setInputFiles({ name: pdfName, mimeType: "application/pdf", buffer: revisedPdf });
-  await form.getByText(`Новый файл · PDF · ${pdfName}`, { exact: true }).waitFor();
+  await form.getByText("Файл выбран", { exact: true }).waitFor();
+  await form.locator(".ac-version-selected").getByText(pdfName, { exact: true }).waitFor();
   await form.getByLabel("Что изменено", { exact: true }).fill("Указаны размеры на втором листе.");
   // The upload succeeds, but the first read of the stage fails after it was saved.
   await admin.route("**" + path, request => request.fulfill({ status: 503, json: { error: "Обновление временно недоступно" } }), { times: 1 });
-  await button(form, "Отправить новую версию").click();
+  await button(form, /^Отправить версию \d+ клиенту · .+$/).click();
   await form.waitFor({ state: "hidden" });
   const retry = button(admin, "Повторить обновление");
   await retry.waitFor();
   assert.equal((await state()).materials[1].versions.length, 2);
   await retry.click();
-  await admin.locator(".ac-view-heading").getByText(pdfName, { exact: false }).waitFor();
+  await checkOpenedFile(pdfName);
   assert.equal(uploads, 2, "retrying a read must not upload a third file");
   await admin.getByLabel("Перейти на страницу").selectOption("2");
   const materials = (await state()).materials;
@@ -143,25 +150,20 @@ try {
 
   await leaveApproval(admin);
   await admin.locator("#tab-overview").click();
-  await admin.locator("#project-route .route-step").first().click();
+  await admin.getByLabel("Сменить этап", { exact: true }).selectOption({index:0});
   const route = admin.locator("#project-route");
-  await button(route, "Открыть: Материалы этапа").waitFor();
-  await button(route, "Открыть: Альбом этапа").click();
-  const album = admin.locator("#project-gallery");
-  await admin.locator("#library-title").getByText(`Альбом этапа «${stage.title}»`, { exact: true }).waitFor();
-  await admin.locator("#library-count").getByText("Изображений в альбоме · 1", { exact: true }).waitFor();
-  assert.equal(await admin.locator("#library-results-count").isVisible(), false);
-  await album.locator(".album-filename").getByText(newName, { exact: true }).waitFor();
-  assert.match(await album.locator(".album-topline").innerText(), /Версия 2/);
-  assert.equal(await album.locator(".album-next").isVisible(), false);
-  await checkDownload(admin, album.locator("a[download]"), current.file, scan);
-  await album.locator(".album-hero-media button").click();
+  assert.equal(await button(route, "Открыть: Альбом этапа").count(), 0);
+  await route.getByRole("button", { name: /^Все материалы/ }).click();
+  const cards = admin.locator(".library-material");
+  await cards.nth(1).waitFor();
+  const photoCard = cards.first();
+  assert.match(await photoCard.innerText(), /Версия 2/);
+  await checkDownload(admin, photoCard.locator("a[download]"), current.file, scan);
+  await photoCard.locator(".gallery-open").click();
   const imageViewer = admin.getByRole("dialog", { name: "Просмотр материала" });
   await imageViewer.getByRole("heading", { name: newName }).waitFor();
+  assert.equal(await imageViewer.getByRole("button", { name: "Следующее фото" }).isVisible(), false);
   await button(imageViewer, "Закрыть").click();
-  await shot(admin, "version-stage-album-desktop");
-  await button(admin, "Все материалы этапа · 2").click();
-  const cards = admin.locator(".library-material");
   assert.deepEqual(await cards.evaluateAll(items => items.map(n => +n.dataset.fileId)),
     materials.map(m => m.currentVersion.file.id));
   await admin.locator("#library-title").getByText(`Материалы этапа «${stage.title}»`, { exact: true }).waitFor();
@@ -173,7 +175,7 @@ try {
   await admin.locator("[data-library-return]").click();
   await cards.nth(1).locator(".library-history").click();
   await admin.locator(".ac-sheet canvas").waitFor();
-  await admin.locator(".ac-view-heading").getByText(pdfName, { exact: false }).waitFor();
+  await checkOpenedFile(pdfName);
 
   const phone = await login(false, true);
   await openFiles(phone, "result", { stageIndex: 0 });
@@ -200,7 +202,7 @@ try {
   await shot(phone, "version-resumed-mobile");
   await notes(phone);
   await button(phone, "Подтвердить исправление").click();
-  await button(phone.getByRole("dialog"), "Сохранить в истории").click();
+  await button(phone.getByRole("dialog", { name: "Подтвердить исправление", exact: true }), "Сохранить в истории").click();
   await phone.locator(".ac-footer .ac-approve:enabled").click();
   await saved(phone);
   await submit(phone);
@@ -244,7 +246,7 @@ try {
   const finishRetry = Promise.withResolvers();
   let readsAfterMove = 0;
   try {
-    await button(form, "Отправить новую версию").click();
+    await button(form, /^Отправить версию \d+ клиенту · .+$/).click();
     assert.equal(await committed.promise, 201);
     await button(form, "Закрыть").click();
     await row(next).locator(".ac-material-open").click();
@@ -286,7 +288,7 @@ try {
   await row(sending).getByText("Ожидает проверки клиента", { exact: true }).waitFor();
   await row(sending).locator(".ac-material-open").click();
   await button(admin.locator(".ac-view-heading"), `Полное имя файла: ${delayedName}`).waitFor();
-  assert.match(await admin.locator(".ac-title").innerText(), /PDF · v2/);
+  assert.match(await admin.locator(".ac-title").innerText(), /PDF · Актуальная · v2/);
 
   // Reassignment revokes the previous client's access while they are reading an existing remark.
   const previousOwner = await login(false);
@@ -310,7 +312,7 @@ try {
   assert.ok(!visibleText.includes(remark) && !visibleText.includes(newName));
   assert.equal(await previousOwner.locator(`#client-projects-panel [data-project-id="${project.id}"]`).count(), 0);
   assert.deepEqual(errors, []);
-  console.log("PASS", browser.version(), "version follow-up, album, archive downloads, mobile approval, delayed upload during a reply and revoked access");
+  console.log("PASS", browser.version(), "version follow-up, stage photos, archive downloads, mobile approval, delayed upload during a reply and revoked access");
 } finally {
   await browser?.close();
   await f.close();

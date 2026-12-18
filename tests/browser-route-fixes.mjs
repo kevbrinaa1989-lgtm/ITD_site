@@ -478,47 +478,23 @@ try {
     const beforeProgress = await page
       .locator("#project-header-progress-text")
       .innerText();
-    await adminRoute.locator(".route-step").nth(2).click();
-    assert.equal(
-      await page.locator("#tab-overview").getAttribute("aria-selected"),
-      "true",
-    );
-    assert.equal(await adminRoute.locator(".route-strip").isVisible(), true);
-    assert.equal(await adminRoute.locator(".route-feature").isVisible(), true);
-    assert.equal(await adminRoute.locator(".route-links").isVisible(), true);
-    assert.equal(
-      await adminRoute.locator(".route-feature-body > .route-links").count(),
-      1,
-    );
-    assert.match(
-      await adminRoute.locator(".route-stage-heading h2").innerText(),
-      /Концепция интерьера/,
-    );
-    assert.equal(
-      await adminRoute.locator(".route-stage-artwork img").getAttribute("src"),
-      "/assets/stages/03.webp",
-    );
-    assert.equal(
-      await adminRoute
-        .locator(".route-step")
-        .nth(2)
-        .getAttribute("aria-pressed"),
-      "true",
-    );
+    const stagePicker = adminRoute.getByRole("combobox",{name:"Сменить этап"});
+    await stagePicker.selectOption(String(stages[2].id));
+    assert.equal(await page.locator("#tab-overview").getAttribute("aria-selected"), "true");
+    assert.equal(await stagePicker.inputValue(), String(stages[2].id));
+    assert.match(await adminRoute.locator(".overview-stage-title h2").innerText(), /Концепция интерьера/);
+    assert.equal(await adminRoute.locator(".overview-materials").isVisible(), true);
     assert.equal(
       await page.locator("#project-header-progress-text").innerText(),
       beforeProgress,
     );
-    await adminRoute.locator(".route-step").nth(1).click();
+    await stagePicker.selectOption(String(stages[1].id));
     assert.match(
-      await adminRoute.locator(".route-stage-heading h2").innerText(),
+      await adminRoute.locator(".overview-stage-title h2").innerText(),
       /Планировочное решение/,
     );
     // The redesigned right-hand shortcuts still open the unified file library.
-    await adminRoute
-      .locator(".route-links > .panel")
-      .nth(0)
-      .getByRole("button")
+    await adminRoute.getByRole("button",{name:/^Все материалы/})
       .click();
     assert.equal(
       await page.locator("#tab-files").getAttribute("aria-selected"),
@@ -535,10 +511,7 @@ try {
       String(stages[1].id),
     );
     await page.locator("#tab-overview").click();
-    await page
-      .locator("#project-route .route-links > .panel")
-      .nth(1)
-      .getByRole("button")
+    await adminRoute.getByRole("button",{name:/^Документы этапа/})
       .click();
     assert.equal(
       await page.locator("#tab-files").getAttribute("aria-selected"),
@@ -554,7 +527,10 @@ try {
       await page.locator("#library-stage").inputValue(),
       String(stages[1].id),
     );
-    await page.locator("#tab-files").click();
+    await page.locator("#tab-overview").click();
+    await page.getByRole("tab", {name:"Файлы",exact:true}).click();
+    assert.equal(await page.locator("#library-stage").inputValue(), String(stages[1].id));
+    await page.getByRole("button", {name:"Файлы без этапа →",exact:true}).click();
     assert.equal(
       await page.locator("#library-stage").inputValue(),
       "unassigned",

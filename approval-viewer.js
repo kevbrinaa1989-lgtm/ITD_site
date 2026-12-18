@@ -42,7 +42,10 @@
       onPosition = () => {},
       position = {},
       showProgress = false,
+      comparisonSide,
       onDisplay = () => {},
+      localFile,
+      onRetry,
     } = {},
   ) {
     let alive = true,
@@ -57,7 +60,9 @@
       page = position.page || 1,
       zoom = position.zoom || 1,
       addMode = false,
+      expanded = false,
       scrollTimer;
+    let fittedWidth, fittedHeight, scrollFraction;
     const pendingPages = new Map(), failedPages = new Set(), reported = new Set();
     const abort = new AbortController(),
       viewport = el("div", undefined, "ac-viewport"),
@@ -101,7 +106,11 @@
     seen.hidden = !showProgress;
     function controls() {
       const count = pdf?.numPages || 1;
-      if (pdf) pageLabel.textContent = `Страница ${page} из ${count}`;
+      if (comparisonSide && expanded) {
+        const sheetNumber = pdf ? ` · ${page}/${count}` : "";
+        pageLabel.textContent = `${comparisonSide} · v${version.versionNumber}${sheetNumber}`;
+      } else if (pdf) pageLabel.textContent = `Страница ${page} из ${count}`;
+      else pageLabel.textContent = imageFile ? "Изображение" : "Документ";
       pagePicker.value = String(page);
       previous.disabled = !pdf || !media || page <= 1;
       next.disabled = !pdf || !media || page >= count;
@@ -132,9 +141,15 @@
       fullState();
     });
     function fullState() {
-      const expanded =
+      const active =
         document.fullscreenElement === host ||
         host.classList.contains("ac-expanded");
+      if (active === expanded) return;
+      expanded = active;
+      if (comparisonSide) {
+        if (!expanded) scrollFraction = undefined;
+        controls();
+      }
       full.title = expanded
         ? "Выйти из полноэкранного режима"
         : "На весь экран";
@@ -164,7 +179,9 @@
     let painted = 0, inView = false;
     function savePage(n) {
       if (pendingPages.has(n)) return pendingPages.get(n);
-      const request = Promise.resolve().then(() => onPage(n)).then(() => {
+      const request = Promise.resolve().then(() => onPage(n)).then(registered => {
+        // A comparison can switch to the archive between paint and registration.
+        if (registered === false) return;
         reported.add(n);
         failedPages.delete(n);
         if (alive) progress();
@@ -226,6 +243,7 @@
             else onMarker({ ...n, existing: true, index: n.draft ? n.index : i });
           });
           b.className = "ac-pin";
+          b.dataset.markerIndex = i;
           if (n.id) b.dataset.noteId = n.id;
           if (n.draft) b.dataset.draftIndex = n.index;
           b.style.left = `${n.x * 100}%`;
@@ -250,7 +268,7 @@
               parseFloat(style.paddingLeft) -
               parseFloat(style.paddingRight),
           ) / w,
-          Math.max(
+          style.getPropertyValue("--ac-fit-to-width").trim() === "1" ? Infinity : Math.max(
             1,
             viewport.clientHeight -
               parseFloat(style.paddingTop) -
@@ -266,8 +284,15 @@
     function setZoom(n) {
       zoom = Math.max(0.5, Math.min(4, n));
       fit();
+      rememberScroll();
       controls();
       positionChanged();
+    }
+    function showDisplayError(error) {
+      displayError = status.textContent = error.message;
+      status.hidden = false;
+      if (onRetry) status.append(" ", toolButton("Повторить открытие", "Повторить открытие", onRetry));
+      onDisplay();
     }
     async function render() {
       const seq = ++serial;
@@ -315,8 +340,7 @@
         p.cleanup();
       } catch (e) {
         if (alive && seq === serial && e.name !== "RenderingCancelledException") {
-          displayError = status.textContent = e.message;
-          onDisplay();
+          showDisplayError(e);
         }
       }
     }
@@ -327,6 +351,7 @@
       );
       if (next === page) return;
       page = next;
+      scrollFraction = undefined;
       if (pdf) pendingRender = render();
     }
     sheet.addEventListener("click", (e) => {
@@ -412,15 +437,37 @@
     viewport.addEventListener("touchend", () => {
       pinch = null;
     });
+    function rememberScroll() {
+      // Rotation can trigger a scroll on the previous sheet size before ResizeObserver runs.
+      if (!comparisonSide || !expanded || !media ||
+          viewport.clientWidth !== fittedWidth || viewport.clientHeight !== fittedHeight) return;
+      const dx = viewport.scrollWidth - viewport.clientWidth;
+      const dy = viewport.scrollHeight - viewport.clientHeight;
+      scrollFraction ??= { x: 0, y: 0 };
+      if (dx > 0) scrollFraction.x = viewport.scrollLeft / dx;
+      if (dy > 0) scrollFraction.y = viewport.scrollTop / dy;
+    }
     viewport.addEventListener(
       "scroll",
       () => {
+        rememberScroll();
         clearTimeout(scrollTimer);
         scrollTimer = setTimeout(positionChanged, 200);
       },
       { passive: true },
     );
-    const resize = new ResizeObserver(fit);
+    const resize = new ResizeObserver(() => {
+      fit();
+      if (!comparisonSide) return;
+      fittedWidth = viewport.clientWidth;
+      fittedHeight = viewport.clientHeight;
+      // One axis may temporarily fit in portrait. Keep its offset for the turn back.
+      if (!scrollFraction) return rememberScroll();
+      if (media) viewport.scrollTo(
+        (viewport.scrollWidth - viewport.clientWidth) * scrollFraction.x,
+        (viewport.scrollHeight - viewport.clientHeight) * scrollFraction.y,
+      );
+    });
     resize.observe(viewport);
     const ready = (async () => {
       try {
@@ -430,7 +477,9 @@
           return;
         }
         let cached;
-        if (prefetched?.id === version.file.id) {
+        if (localFile) {
+          cached = await localFile.arrayBuffer();
+        } else if (prefetched?.id === version.file.id) {
           const item = prefetched;
           prefetched = null;
           cached = await item.promise;
@@ -493,8 +542,7 @@
         viewport.scrollTo(position.scrollX || 0, position.scrollY || 0);
       } catch (e) {
         if (alive && e.name !== "AbortError") {
-          displayError = status.textContent = e.message;
-          onDisplay();
+          showDisplayError(e);
         }
       }
     })();
@@ -566,7 +614,8 @@
         if (!alive || !media) return;
         sheet.querySelector(".ac-pin.is-located")?.classList.remove("is-located");
         const pin = n.id ? sheet.querySelector(`.ac-pin[data-note-id="${n.id}"]`) :
-          sheet.querySelector(`.ac-pin[data-draft-index="${n.index}"]`);
+          n.index != null ? sheet.querySelector(`.ac-pin[data-draft-index="${n.index}"]`) :
+          sheet.querySelector(`.ac-pin[data-marker-index="${markers.indexOf(n)}"]`);
         pin?.classList.add("is-located");
         const r = sheet.getBoundingClientRect(),
           area = viewport.getBoundingClientRect();

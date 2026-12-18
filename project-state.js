@@ -42,8 +42,13 @@
     const source = String(file?.review?.originalName || originalName || file?.name || "").trim();
     const logical = String(title || file?.review?.title || "").trim();
     const withoutExtension = (name) => name.replace(/\.[^.\s/\\]+$/u, "").trim();
-    if (logical && logical !== source && readableName(withoutExtension(logical))) return logical;
-    const name = withoutExtension(source);
+    const stem = withoutExtension(source);
+    // Document uploads default to the stem, while material uploads keep the extension.
+    const defaultTitle = logical === source || (file?.category === "document" && logical === stem);
+    if (logical && !defaultTitle &&
+        (file?.review?.originalName || originalName || readableName(withoutExtension(logical)))) return logical;
+    const name = stem.replace(/[._ -]v\d+$/i, "").trim();
+    if (file?.category === "document" && logical === stem) return name || logical;
     if (readableName(name)) return name;
     const id = file?.review?.materialId || file?.id;
     return id ? "Материал №" + id : "Материал проекта";

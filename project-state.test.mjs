@@ -2,6 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import "./project-state.js";
 const { currentStage, selectedStage, progress, materialLabel } = globalThis.ITDProjectState;
+
+test("A material keeps its first descriptive name or the exact manual title across revisions", () => {
+  const file = { name: "03-socket-v3.pdf", review: { originalName: "01-socket-v1.pdf", materialId: 7 } };
+  assert.equal(materialLabel({ file, title: file.review.originalName }), "01-socket");
+  const document = { ...file, category: "document" };
+  assert.equal(materialLabel({ file: document, title: "01-socket-v1" }), "01-socket");
+  assert.equal(materialLabel({ file: document, title: "Приложение 1-v2" }), "Приложение 1-v2");
+  for (const title of ["Кухонный фартук · Э1", "1100", "Э1-v2", "02. План 2026"]) {
+    assert.equal(materialLabel({ file, title }), title);
+  }
+  assert.equal(materialLabel({ file: { name: "01-Э1-1100.pdf" } }), "01-Э1-1100");
+});
 const stages = (statuses) =>
   statuses.map((status, id) => ({
     id: id + 1,

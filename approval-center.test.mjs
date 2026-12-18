@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { readFileSync, existsSync } from "node:fs";
 import { PDFDocument } from "pdf-lib";
+import PDFKit from "pdfkit";
+import { initApprovalCenter } from "./approval-center.mjs";
 import { ownershipFixture } from "./tests/ownership-fixture.mjs";
 import { fixtures } from "./tests/preview-fixtures.mjs";
 import {
@@ -19,7 +23,7 @@ async function setup(t, count = 1) {
     s = p.stages[0],
     client = f.clients[0].cookie;
   const route = `/api/approval-center/projects/${p.id}/stages/${s.id}`;
-  async function upload(extra = {}) {
+  async function upload(extra = {}, status = 201) {
     const [name, contentType, bytes] = fixtures[0];
     return f.api(
       `/api/projects/${p.id}/files`,
@@ -34,7 +38,7 @@ async function setup(t, count = 1) {
       },
       f.admin,
       "POST",
-      201,
+      status,
     );
   }
   for (let i = 0; i < count; i++)
@@ -93,6 +97,201 @@ async function setup(t, count = 1) {
     submit,
   };
 }
+const attachmentPath = id => `/api/approval-center/attachments/${id}`;
+const uploadAttachment = (f, versionId, name, content = name, options = {}) =>
+  f.api(`/api/approval-center/versions/${versionId}/attachments`, {
+    operationId: options.operationId || randomUUID(), name, contentType: options.contentType || "text/plain",
+    data: Buffer.from(content).toString("base64"),
+  }, options.cookie ?? f.client, "POST", options.status ?? 201);
+
+test("remark attachments enforce the per-file boundary, actual format, ownership, idempotency and private staging", async t => {
+  const f = await setup(t);
+  const v = (await f.state()).materials[0].currentVersion.id;
+  const shared = {operationId: randomUUID()};
+  const large = Buffer.alloc(10 * 1024 * 1024, "a");
+  const {attachment: file} = await uploadAttachment(f, v, "Чертёж.txt", large, shared);
+  assert.deepEqual(file, {id:file.id, name:"Чертёж.txt", contentType:"text/plain", size:large.length});
+  assert.deepEqual((await uploadAttachment(f, v, file.name, large, shared)).attachment, file);
+  await uploadAttachment(f, v, file.name, "Другой файл", {...shared, status:409});
+  await uploadAttachment(f, v, "больше.txt", Buffer.alloc(large.length + 1, "a"), {status:413});
+  await uploadAttachment(f, v, "чертёж.png", "Это текст", {contentType:"image/png", status:415});
+  await uploadAttachment(f, v, "../чужой.txt", "a", {status:400});
+  await uploadAttachment(f, v, "нельзя.txt", "a", {cookie:f.admin, status:403});
+  await uploadAttachment(f, v, "чужой.txt", "a", {cookie:f.clients[1].cookie, status:403});
+  const path = attachmentPath(file.id);
+  const privateDownload = await f.request(path+"/download", null, f.client);
+  assert.equal(privateDownload.status, 200);
+  assert.match(privateDownload.headers.get("content-disposition"), /^attachment;/);
+  assert.equal(privateDownload.headers.get("x-content-type-options"), "nosniff");
+  assert.deepEqual(Buffer.from(await privateDownload.arrayBuffer()), large);
+  await f.api(path+"/download", null, null, "GET", 401);
+  await f.api(path+"/download", null, f.admin, "GET", 404);
+  await f.api(path+"/download", null, f.clients[1].cookie, "GET", 403);
+  assert.equal(f.rows("SELECT count(*) AS n FROM files")[0].n, 1);
+  const blob = join(f.dataDir, "files", f.rows("SELECT path FROM approval_remark_attachments")[0].path);
+  await f.api(path, null, f.client, "DELETE");
+  await f.api(path, null, f.client, "DELETE");
+  assert.equal(existsSync(blob), false);
+  await f.api(path+"/download", null, f.client, "GET", 404);
+  await uploadAttachment(f, v, file.name, large, {...shared, status:409});
+});
+
+test("remark attachments follow each draft marker, publish atomically with its own text, and survive restore", async t => {
+  const f = await setup(t, 2);
+  const [m, other] = (await f.state()).materials;
+  const v = m.currentVersion.id;
+  const add = async (name, vid = v) => (await uploadAttachment(f, vid, name)).attachment;
+  const general = await add("Общее.txt"), first = await add("Розетка.txt"), second = await add("Диван.txt");
+  const dropped = await add("Лишнее.txt"), privateFile = await add("Потом.txt", other.currentVersion.id);
+  const pin = (x, attachments) => ({page:1,x,y:0.3,body:"Сдвинуть",attachments});
+  const pending = {...f.entry(other, null, ""), attachments:[privateFile]};
+  let e = {...f.entry(m, "changes_requested", "Сдвинуть", [pin(0.1,[first]),pin(0.5,[second])]),
+    attachments:[{...general, name:"Подменённое имя.txt"},dropped]};
+  const firstDraft = await f.save([e,pending]);
+  assert.deepEqual(firstDraft.entries[0].attachments, [general,dropped]);
+  await f.restart();
+  assert.deepEqual((await f.state()).draft, firstDraft);
+  await f.api(attachmentPath(general.id), null, f.client, "DELETE", 409);
+  e = {...e, attachments:[general], markers:[pin(0.5,[second]),pin(0.1,[first])]};
+  const saveBody = entries => ({entries, position:{}, expectedRevision:firstDraft.revision});
+  await f.api(f.route+"/draft", saveBody([{...e,attachments:[privateFile]},pending]), f.client, "PUT", 404);
+  await f.api(f.route+"/draft", saveBody([{...e,attachments:[first]},pending]), f.client, "PUT", 400);
+  await f.api(f.route+"/draft", {...saveBody([e,pending]),expectedRevision:99}, f.client, "PUT", 409);
+  assert.equal((await f.request(attachmentPath(dropped.id)+"/download", null, f.client)).status, 200);
+  const d = await f.api(f.route+"/draft", saveBody([e,pending]), f.client, "PUT");
+  const retry = await f.api(f.route+"/draft", saveBody([e,pending]), f.client, "PUT");
+  assert.deepEqual(retry, d);
+  await f.api(attachmentPath(dropped.id)+"/download", null, f.client, "GET", 404);
+  await f.api(f.route+"/submit", {confirm:true, operationId:randomUUID(), expectedRevision:d.revision}, f.client, "POST", 400);
+  await f.api(attachmentPath(general.id)+"/download", null, f.admin, "GET", 404);
+  const packet = {operationId:randomUUID(), expectedRevision:d.revision, confirm:true, decisionsOnly:true};
+  const result = await f.api(f.route+"/submit", packet, f.client);
+  assert.equal((await f.api(f.route+"/submit", packet, f.client)).packageId, result.packageId);
+  const adminState = await f.api(f.route, null, f.admin);
+  assert.deepEqual(adminState.draft.entries, []);
+  assert.deepEqual(adminState.materials[0].returnComments[0].attachments, [general]);
+  assert.deepEqual(adminState.materials[0].notes.map(n => [n.x, n.attachments]), [[0.5,[second]],[0.1,[first]]]);
+  assert.deepEqual((await f.state()).draft.entries, [pending]);
+  const receipt = await f.api(`/api/approval-center/packages/${result.packageId}`, null, f.admin);
+  assert.deepEqual(receipt.materials[0].attachments, [general]);
+  assert.deepEqual(receipt.materials[0].markers.map(n => n.attachments), [[second],[first]]);
+  await f.api(attachmentPath(first.id), null, f.client, "DELETE", 403);
+  for (const file of [general,first,second]) {
+    const download = await f.request(attachmentPath(file.id)+"/download", null, f.admin);
+    assert.equal(await download.text(), file.name);
+    await f.api(attachmentPath(file.id)+"/download", null, f.clients[1].cookie, "GET", 403);
+  }
+  await f.api(attachmentPath(privateFile.id)+"/download", null, f.admin, "GET", 404);
+  assert.equal(f.rows("SELECT count(*) AS n FROM files")[0].n, 2);
+  const rows = f.rows("SELECT * FROM approval_remark_attachments ORDER BY id");
+  await f.stop();
+  const {backupDir} = await bindData(f.dataDir, {settingsFile:join(f.root,"settings.json"),backupDestination:join(f.root,"copies")});
+  verifyBackup(backupDir);
+  const restored = join(f.root, "restored");
+  restoreBackup(backupDir, restored);
+  const db = new DatabaseSync(join(restored,"itd.sqlite"), {readOnly:true});
+  try {
+    assert.deepEqual(db.prepare("SELECT * FROM approval_remark_attachments ORDER BY id").all().map(f => ({...f})), rows);
+    for (const file of rows.filter(a => !a.discarded))
+      assert.equal(readFileSync(join(restored, "files", file.path), "utf8"), file.name);
+  } finally { db.close(); }
+});
+
+test("remark attachments use the existing per-client review action limit", async t => {
+  const f = await setup(t);
+  const version = (await f.state()).materials[0].currentVersion.id;
+  const view = `/api/material-versions/${version}/view`;
+  for (let i = 0; i < 119; i++) await f.api(view, {}, f.client);
+  await uploadAttachment(f, version, "Файл.txt");
+  await f.api(view, {}, f.client, "POST", 429);
+  await uploadAttachment(f, version, "Ещё один.txt", "данные", {status:429});
+  assert.equal(f.rows("SELECT count(*) AS n FROM approval_remark_attachments")[0].n, 1);
+});
+
+test("moving a material between stages cannot bind its attachments to two drafts", async t => {
+  const f = await setup(t);
+  const [material] = (await f.state()).materials;
+  const v = material.currentVersion;
+  const originalFile = (await uploadAttachment(f, v.id, "Первый этап.txt")).attachment;
+  const staged = f.entry(material, "changes_requested", "Уточнить положение розетки");
+  const beforeMove = await f.save([{...staged, attachments:[originalFile]}]);
+
+  const nextStage = f.p.stages[1];
+  await f.api(`/api/projects/${f.p.id}/files/${v.file.id}`,
+    {stageId:nextStage.id, expectedStageId:f.s.id}, f.admin, "PATCH");
+  const nextRoute = `/api/approval-center/projects/${f.p.id}/stages/${nextStage.id}`;
+  const newFile = (await uploadAttachment(f, v.id, "Второй этап.txt")).attachment;
+  const saveNext = (files, status = 200) => f.api(nextRoute+"/draft", {
+    expectedRevision:0, position:{}, entries:[{...staged, attachments:files}],
+  }, f.client, "PUT", status);
+  await saveNext([newFile, originalFile], 409);
+  assert.deepEqual((await f.state()).draft, beforeMove);
+  assert.deepEqual((await f.api(nextRoute, null, f.client)).draft.entries, []);
+
+  const next = await saveNext([newFile]);
+  await f.save([], beforeMove.revision);
+  await f.api(attachmentPath(originalFile.id)+"/download", null, f.client, "GET", 404);
+  const decision = await f.api(nextRoute+"/submit", {confirm:true, operationId:randomUUID(), expectedRevision:next.revision}, f.client);
+  const receipt = await f.api(`/api/approval-center/packages/${decision.packageId}`, null, f.admin);
+  assert.deepEqual(receipt.materials[0].attachments, [newFile]);
+  assert.equal(await (await f.request(attachmentPath(newFile.id)+"/download", null, f.admin)).text(), newFile.name);
+});
+
+test("version comments and note responses share private attachments exactly once, including historical versions", async t => {
+  const f = await setup(t);
+  const m = (await f.state()).materials[0], v = m.currentVersion.id;
+  const add = async name => (await uploadAttachment(f, v, name)).attachment;
+  const remark = await add("Референс.txt"), extra = await add("Размеры.txt");
+  const commentPath = `/api/material-versions/${v}/comments`, body = {text:"Смотрите пример",attachments:[remark,extra]};
+  const {event} = await f.api(commentPath, body, f.client);
+  assert.deepEqual(event.attachments, [remark,extra]);
+  assert.equal((await f.api(commentPath, body, f.client)).event.id, event.id);
+  await f.api(commentPath, {...body, text:"Другой текст"}, f.client, "POST", 409);
+  await f.api(commentPath, {...body, attachments:[remark]}, f.client, "POST", 409);
+  const pin = {page:1,x:0.1,y:0.3,body:"Светильник"};
+  await f.submit((await f.save([f.entry(m, "changes_requested", "", [pin])])).revision);
+  const note = (await f.state()).materials[0].notes[0], reply = await add("Потолок.txt");
+  const notePath = `/api/approval-center/notes/${note.id}/events`;
+  const response = {body:"Высота на схеме",type:"reply",expectedRevision:note.revision,versionId:v,attachments:[reply]};
+  await f.api(notePath, response, f.client);
+  assert.equal((await f.api(notePath, response, f.client)).replayed, true);
+  assert.deepEqual((await f.state()).materials[0].notes[0].history.at(-1).attachments, [reply]);
+  let {events} = await f.api(`/api/materials/${m.id}`, null, f.admin);
+  assert.deepEqual(events.filter(e => e.type==="comment").map(e => e.attachments), [[remark,extra]]);
+  assert.deepEqual(events.filter(e => e.type==="annotation_reply").map(e => e.attachments), [[reply]]);
+  await f.upload({materialId:m.id, expectedVersionId:v,
+    correctionReport:{description:"Уточнён размер",resolutions:[{noteId:note.id, fixed:true, explanation:"Высота добавлена"}]}});
+  const archived = await add("К старой версии.txt");
+  const legacyComment = await f.api(commentPath, {text:"Архивная ссылка", attachments:[archived]}, f.client);
+  assert.deepEqual(legacyComment.event.attachments, [archived]);
+  const privateFile = await add("Черновик.txt");
+  await f.api(`/api/admin/projects/${f.p.id}/assign`, {clientId:f.clients[1].id,expectedClientId:f.clients[0].id,confirm:true}, f.admin, "POST");
+  await f.api(attachmentPath(archived.id)+"/download", null, f.client, "GET", 403);
+  assert.equal((await f.request(attachmentPath(archived.id)+"/download", null, f.clients[1].cookie)).status, 200);
+  await f.api(attachmentPath(privateFile.id)+"/download", null, f.clients[1].cookie, "GET", 404);
+});
+
+test("version comments accept a 4000-character remark and multiple long attachment names", async t => {
+  const f = await setup(t);
+  const version = (await f.state()).materials[0].currentVersion.id;
+  const endpoint = `/api/material-versions/${version}`;
+  const attachments = [];
+  for (let i = 1; i <= 26; i++) {
+    const name = `Образец ${i} ${"цвет отделки ".repeat(12)}.txt`;
+    attachments.push((await uploadAttachment(f, version, name, "Образец")).attachment);
+  }
+  const text = "Сверьте, пожалуйста, оттенок по приложенным образцам. ".repeat(100).slice(0, 4000);
+  const body = {text, attachments};
+  assert.ok(Buffer.byteLength(JSON.stringify(body)) > 16 * 1024);
+  const {event} = await f.api(endpoint+"/comments", body, f.client);
+  assert.equal(event.body, text.trim());
+  assert.deepEqual(event.attachments, attachments);
+  const replay = await f.api(endpoint+"/comments", {text,attachments:attachments.map(({id}) => ({id}))}, f.client);
+  assert.equal(replay.event.id, event.id);
+  await f.api(endpoint+"/comments", {text:text+"а", attachments}, f.client, "POST", 400);
+  await f.api(endpoint+"/view", body, f.client, "POST", 413);
+});
+
 for (const count of [1, 10, 30, 50, 100])
   test(`atomic approval packet of ${count} files, one notification, one immutable PDF statement`, async (t) => {
     const f = await setup(t, count),
@@ -141,6 +340,85 @@ for (const count of [1, 10, 30, 50, 100])
       statement,
     );
   });
+test("a PDF generation failure is readable and the same submitted package can be downloaded again", async t => {
+  const f = await setup(t);
+  const [material] = (await f.state()).materials;
+  await f.confirm(material.currentVersion);
+  const submitted = await f.submit((await f.save([f.entry(material)])).revision);
+  const path = `/api/approval-center/packages/${submitted.packageId}`;
+  const statement = await f.api(path, null, f.client);
+  const saved = () => f.rows("SELECT * FROM approval_packages ORDER BY id");
+  const before = saved();
+
+  async function checkFailure() {
+    const failed = await f.request(path + "/pdf", null, f.client);
+    assert.equal(failed.status, 500);
+    assert.match(failed.headers.get("content-type"), /^text\/plain; charset=utf-8/i);
+    assert.equal(failed.headers.get("content-disposition"), null);
+    const explanation = await failed.text();
+    assert.match(explanation, /Решения сохранены/);
+    assert.match(explanation, /повторить скачивание/);
+    assert.doesNotMatch(explanation, /unavailable-report-font|ENOENT|PDF stream interrupted/);
+    assert.deepEqual(await f.api(path, null, f.client), statement);
+    assert.deepEqual(saved(), before);
+  }
+  const font = PDFKit.prototype.font;
+  const brokenFont = t.mock.method(PDFKit.prototype, "font", function (source, ...args) {
+    if (typeof source === "string" && source.endsWith(".ttf"))
+      source = join(f.root, "unavailable-report-font.ttf");
+    return font.call(this, source, ...args);
+  });
+  try {
+    await checkFailure();
+  } finally {
+    brokenFont.mock.restore();
+  }
+  const brokenStream = t.mock.method(PDFKit.prototype, "end", function () {
+    this.destroy(new Error("PDF stream interrupted"));
+  });
+  try {
+    await checkFailure();
+  } finally {
+    brokenStream.mock.restore();
+  }
+
+  const retry = await f.request(path + "/pdf", null, f.client);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.headers.get("content-type"), "application/pdf");
+  assert.match(retry.headers.get("content-disposition"), /^attachment;/);
+  assert.ok((await PDFDocument.load(await retry.arrayBuffer())).getPageCount() >= 1);
+  assert.deepEqual(saved(), before);
+});
+test("a finished PDF still requires a current session and permission for its project", async t => {
+  const packet = { id: 1, projectId: 17, snapshot: JSON.stringify({
+    roundNumber: 1, projectTitle: "Образец", stageTitle: "Обмеры", actorName: "Клиент", materials: [], createdAt: 0,
+  }) };
+  const user = { id: 3, role: "client" };
+  const render = t.mock.method(PDFKit.prototype, "end");
+  for (const denied of ["session", "project"]) {
+    const checks = [], before = render.mock.callCount();
+    const center = initApprovalCenter({
+      db: { exec() {}, prepare: () => ({ get: () => packet }) },
+      review: { transaction: action => action(), access(id, actor, fail) {
+        assert.equal(id, packet.projectId);
+        assert.equal(actor, user);
+        checks.push("project");
+        if (denied === "project" && render.mock.callCount() > before) fail(403, "Нет доступа");
+      } },
+      remarkAttachments: { handle: () => false },
+      fontPath: fileURLToPath(new URL("./assets/fonts/itd-font-1.ttf", import.meta.url)),
+    });
+    const req = { itdRecheckSession() {
+      assert.equal(render.mock.callCount(), before + 1);
+      checks.push("session");
+      if (denied === "session") throw Object.assign(new Error("Войдите в кабинет"), { status: 401 });
+    } };
+    const res = { writeHead() { assert.fail("PDF headers were sent after access expired"); } };
+    await assert.rejects(center.handle({ req, res, path: "/api/approval-center/packages/1/pdf", method: "GET", user }),
+      { status: denied === "session" ? 401 : 403 });
+    assert.deepEqual(checks, denied === "session" ? ["project", "session"] : ["project", "session", "project"]);
+  }
+});
 test("submitted return text stays with its project, stage and version and appears once alongside its pins", async (t) => {
   const f = await setup(t, 3);
   const [general, pinned, both] = (await f.state()).materials;
@@ -268,12 +546,63 @@ test("two confirmed corrections on the returned file allow one new explicit appr
   assert.deepEqual(await f.api(statementPath, null, f.client), firstStatement);
   const after = await material();
   assert.equal(after.currentVersion.status, "approved");
+  const dashboard = await f.api("/api/admin/workspace", null, f.admin);
+  assert.deepEqual(dashboard.attention, [], "the original return cannot ask for a studio reply after final approval");
+  assert.deepEqual(dashboard.waiting.map(item => item.materialId), [other.id]);
   assert.equal(after.canApproveAfterCorrection, false);
   assert.deepEqual(after.currentVersion.file.review.decisionHistory.map(e => e.type), ["changes_requested", "approved"]);
   assert.equal(after.notes.length, 2);
   const state = await f.state();
   assert.equal(state.stage.acceptedSeparately, false);
   assert.equal(state.materials.find(m => m.id === other.id).currentVersion.status, "pending_approval");
+});
+test("studio dashboard follows a returned material through correction, draft approval and package submission", async (t) => {
+  const f = await setup(t);
+  const dashboard = () => f.api("/api/admin/workspace", null, f.admin);
+  const [original] = (await f.state()).materials;
+  const v1 = original.currentVersion.id;
+  const note = { page: 1, x: 0.3, y: 0.6, body: "Перенести дверь" };
+
+  const draft = await f.save([f.entry(original, "changes_requested", "", [note])]);
+  assert.deepEqual((await dashboard()).attention, []);
+  const returned = await f.submit(draft.revision);
+  const [toFix] = (await f.state()).materials;
+  const beforeFix = await dashboard();
+  assert.equal(beforeFix.attention[0].versionId, v1);
+  assert.ok(beforeFix.attention[0].reasons.includes("changes_requested"));
+  assert.deepEqual(beforeFix.waiting, []);
+
+  await f.upload({
+    name: "Планировка-v2.png", materialId: original.id, expectedVersionId: v1,
+    correctionReport: { description: "Дверь перенесена", resolutions: [
+      { noteId: toFix.notes[0].id, fixed: true, explanation: "Обновлён план" },
+    ] },
+  });
+  const [updated] = (await f.state()).materials;
+  const v2 = updated.currentVersion.id;
+  const afterUpload = await dashboard();
+  await f.confirm(updated.currentVersion);
+  const fixed = updated.notes[0];
+  await f.api(`/api/approval-center/notes/${fixed.id}/events`, {
+    type: "confirmed", body: "Исправление принято", versionId: v2, expectedRevision: fixed.revision,
+  }, f.client);
+  const approval = await f.save([f.entry(updated)]);
+  const beforeSubmit = await dashboard();
+  const accepted = await f.submit(approval.revision);
+  assert.notEqual(accepted.packageId, returned.packageId);
+
+  const final = await dashboard();
+  assert.deepEqual(final.attention, [], "a completed return cannot ask for a studio reply");
+  assert.deepEqual(final.waiting, []);
+  assert.equal(final.counts.unansweredThreads, 0);
+  for (const pending of [afterUpload, beforeSubmit]) {
+    assert.deepEqual(pending.attention, []);
+    assert.deepEqual(pending.waiting.map(item => item.versionId), [v2]);
+    assert.equal(pending.counts.pendingApproval, 1);
+  }
+  const [material] = (await f.state()).materials;
+  assert.deepEqual(material.versions.map(version => version.status), ["changes_requested", "approved"]);
+  assert.equal(material.notes[0].body, note.body);
 });
 test("moving a returned file between stages keeps its history and scopes the new approval to its current stage", async (t) => {
   const f = await setup(t);
@@ -693,10 +1022,10 @@ test("ownership, roles, stage scoping, idempotency payload binding and optional 
   assert.equal(manual.approved, true);
   assert.equal(manual.acceptedSeparately, false);
 });
-test("designer publishes selected existing files atomically with one notification and stable retry", async (t) => {
+test("designer publishes all 101 selected files with one notification and stable retry", async (t) => {
   const f = await setup(t, 0),
     files = [];
-  for (let i = 0; i < 10; i++)
+  for (let i = 0; i < 101; i++)
     files.push(await f.upload({ name: `Публикация-${i}.png`, review: false }));
   const request = {
     fileIds: files.map((f) => f.id).reverse(),
@@ -706,7 +1035,7 @@ test("designer publishes selected existing files atomically with one notificatio
   await f.api(f.route + "/publish", request, f.client, "POST", 403);
   const before = f.rows("SELECT count(*) AS n FROM review_notifications")[0].n;
   const result = await f.api(f.route + "/publish", request, f.admin);
-  assert.equal(result.materials.length, 10);
+  assert.equal(result.materials.length, files.length);
   assert.equal(
     f.rows("SELECT count(*) AS n FROM review_notifications")[0].n,
     before + 1,
@@ -720,6 +1049,98 @@ test("designer publishes selected existing files atomically with one notificatio
   const revised = (await f.state()).materials;
   assert.deepEqual(revised.map((m) => m.id), ordered.map((m) => m.id));
   assert.equal(revised[0].currentVersion.versionNumber, 2);
+});
+
+test("only explicitly sent files appear in client lists, the approval center, previews and downloads", async (t) => {
+  const f = await setup(t, 0);
+  const filesPath = `/api/projects/${f.p.id}/files`;
+  const card = { title: "Смета проекта", kind: "Смета", number: "С-7", date: "2026-11-20" };
+  const [name, contentType, pdfBytes] = fixtures.find((row) => row[1] === "application/pdf");
+  const documentUpload = { name, contentType, data: pdfBytes.toString("base64"), category: "document", review: false };
+  const plan = await f.upload({ review: false });
+  const estimate = await f.upload({ ...documentUpload, document: card });
+  const privateFile = await f.upload({ review: false });
+  const unassigned = await f.upload({ ...documentUpload, stageId: null });
+  const selectedFiles = [[plan, fixtures[0][2]], [estimate, pdfBytes], [unassigned, pdfBytes]];
+  const ids = (rows) => rows.map((row) => row.id);
+  const projectFiles = async (cookie) =>
+    (await f.api("/api/projects", null, cookie)).projects.find((p) => p.id === f.p.id).files;
+  const stageFiles = async (scope, cookie) =>
+    (await f.api(`${filesPath}?stageId=${scope}`, null, cookie)).files;
+  const publish = (fileIds) => ({ fileIds, expectedClientId: f.p.clientId, operationId: randomUUID(), confirm: true });
+
+  assert.deepEqual(ids(await projectFiles(f.admin)), [plan.id, estimate.id, privateFile.id, unassigned.id]);
+  assert.deepEqual(await projectFiles(f.client), []);
+  assert.deepEqual(await stageFiles(f.s.id, f.client), []);
+  assert.deepEqual(await stageFiles("none", f.client), []);
+  assert.deepEqual((await f.state()).materials, []);
+  assert.deepEqual((await f.api("/api/notifications", null, f.client)).notifications, []);
+  for (const [file, bytes] of selectedFiles) {
+    for (const action of ["preview", "download"]) {
+      await f.api(`/api/files/${file.id}/${action}`, null, f.client, "GET", 404);
+      await f.api(`/api/files/${file.id}/${action}`, null, f.clients[1].cookie, "GET", 403);
+      const allowed = await f.request(`/api/files/${file.id}/${action}`, null, f.admin);
+      assert.equal(allowed.status, 200);
+      assert.deepEqual(Buffer.from(await allowed.arrayBuffer()), bytes);
+    }
+  }
+
+  const endpoint = f.route + "/publish";
+  await f.api(endpoint, publish([plan.id, unassigned.id]), f.admin, "POST", 409);
+  const batch = publish([plan.id, estimate.id]);
+  await f.api(endpoint, { ...batch, expectedClientId: f.clients[1].id }, f.admin, "POST", 409);
+  assert.deepEqual(await projectFiles(f.client), []);
+  const result = await f.api(endpoint, batch, f.admin);
+  assert.deepEqual(await f.api(endpoint, batch, f.admin), result);
+  await f.api(endpoint, { ...batch, fileIds: [privateFile.id] }, f.admin, "POST", 409);
+  await f.api(endpoint, publish([privateFile.id, plan.id]), f.admin, "POST", 409);
+  assert.equal((await f.api("/api/notifications", null, f.client)).notifications.length, 1);
+  assert.deepEqual(ids(await projectFiles(f.client)), [plan.id, estimate.id]);
+  const visible = await stageFiles(f.s.id, f.client);
+  assert.deepEqual(ids(visible), [plan.id, estimate.id]);
+  assert.deepEqual(visible[1].document, card);
+  assert.deepEqual((await f.state()).materials.map((m) => m.currentVersion.file.id), [plan.id, estimate.id]);
+
+  const noStage = `/api/approval-center/projects/${f.p.id}/stages/0`;
+  await f.api(noStage + "/publish", publish([unassigned.id]), f.admin);
+  await f.restart();
+  assert.deepEqual(ids(await stageFiles("none", f.client)), [unassigned.id]);
+  assert.deepEqual((await f.api(noStage, null, f.client)).materials.map((m) => m.currentVersion.file.id), [unassigned.id]);
+  for (const [file, bytes] of selectedFiles) {
+    for (const action of ["preview", "download"]) {
+      const allowed = await f.request(`/api/files/${file.id}/${action}`, null, f.client);
+      assert.equal(allowed.status, 200);
+      assert.deepEqual(Buffer.from(await allowed.arrayBuffer()), bytes);
+    }
+  }
+  assert.deepEqual(ids(await projectFiles(f.client)), [plan.id, estimate.id, unassigned.id]);
+});
+
+test("a directly sent document keeps its category, card and published versions through replacement", async (t) => {
+  const f = await setup(t, 0);
+  const document = { title: "Обмерная ведомость", kind: "Ведомость", number: "17", date: "2026-11-19" };
+  const first = await f.upload({ name: "v1.png", category: "document", document });
+  const original = { materialId: first.review.materialId, expectedVersionId: first.review.versionId };
+  await f.upload({ name: "v2.png", category: "result", ...original }, 400);
+  const replacement = await f.upload({
+    name: "v2.png", category: "document", ...original,
+  });
+  const state = await f.state();
+  assert.equal(state.materials.length, 1);
+  assert.equal(state.materials[0].title, document.title);
+  assert.equal(state.materials[0].currentVersion.file.id, replacement.id);
+  const filesPath = `/api/projects/${f.p.id}/files`;
+  const documents = () => f.api(`${filesPath}?category=document&stageId=${f.s.id}`, null, f.client);
+  const list = await documents();
+  assert.deepEqual(list.files.map((file) => file.id), [first.id, replacement.id]);
+  assert.deepEqual(list.files.map((file) => file.document), [document, document]);
+  assert.deepEqual(list.files.map((file) => file.review.isCurrent), [false, true]);
+  const title = "Уточнённая ведомость";
+  await f.api(`${filesPath}/${replacement.id}`, {
+    expectedStageId: f.s.id, expectedTitle: document.title, title,
+  }, f.admin, "PATCH");
+  assert.equal((await f.state()).materials[0].title, title);
+  assert.deepEqual((await documents()).files.map((file) => file.document.title), [document.title, title]);
 });
 
 test("backup and restore preserve approval snapshots, drafts, annotations and corrections exactly", async (t) => {

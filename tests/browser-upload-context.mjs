@@ -301,6 +301,7 @@ try {
       pb,
     );
     await form.locator("select[name=category]").selectOption("document");
+    await form.locator("#upload-for-review").check();
     const bDocument = await send(pb);
     await waitCleared();
     assert.deepEqual(await fileBytes(bDocument, b), bBytes);
@@ -326,6 +327,7 @@ try {
     await fileBytes(aImage, b, 403);
     await choose({ name: "Договор-Анны.pdf", mimeType: pdfType, buffer: pdf });
     await form.locator("select[name=category]").selectOption("document");
+    await form.locator("#upload-for-review").check();
     const aPdf = await send();
     await waitCleared();
     assert.deepEqual(await fileBytes(aPdf, a), pdf);
@@ -395,7 +397,7 @@ try {
       "Every file receives its own secure upload intent",
     );
     const latestProject = (
-      await api("/api/projects", { cookie: a.cookie })
+      await api("/api/projects", { cookie: adminCookie })
     ).projects.find((p) => p.id === pa.id);
     const batchNames = [
       "Договор-подряда.txt",
@@ -414,6 +416,7 @@ try {
     });
     assert.equal(uploaded[1].document.number, "2");
     assert.equal(uploaded[2].document.kind, "План");
+    for (const file of uploaded) await fileBytes(file, a, 404);
     await fileBytes(uploaded[0], b, 403);
     await openFiles(page, "document");
     const savedCard = page
@@ -455,10 +458,18 @@ try {
       ),
     );
     await shot("in-flight-blocked");
+    const listRoute = `**/api/projects/${pa.id}/files?*`;
+    await page.route("**/api/projects", route => route.abort("failed"));
+    await page.route(listRoute, route => route.abort("failed"));
     releaseFile();
     assert.equal((await inflightResponse).status(), 201);
     await page.unroute(fileRoute);
     await waitCleared();
+    await page.waitForFunction(() => !document.querySelector("#upload-file-form").dataset.busy);
+    assert.equal(await page.locator("#library-upload-dialog").isVisible(), false);
+    assert.match(await page.locator("#status-message").innerText(), /Файл загружен.*Обновить/);
+    await page.unroute("**/api/projects");
+    await page.unroute(listRoute);
     // The server saves the first request, but the browser loses its response. Retry must reuse the receipt.
     await openProject(page, pa.id);
     await openUpload(page);
@@ -500,7 +511,7 @@ try {
       posts[beforeRetryPosts].body.uploadIntent,
       posts[beforeRetryPosts + 1].body.uploadIntent,
     );
-    const aProjects = (await api("/api/projects", { cookie: a.cookie }))
+    const aProjects = (await api("/api/projects", { cookie: adminCookie }))
       .projects;
     assert.equal(
       aProjects
@@ -509,6 +520,7 @@ try {
       1,
     );
     await fileBytes(retry, b, 403);
+    await fileBytes(retry, a, 404);
     async function versionForm() {
       await closeUpload(page);
       if (await page.locator("#tab-review").getAttribute("aria-selected") !== "true") await page.locator("#tab-review").click();
@@ -580,7 +592,7 @@ try {
         r.request().method() === "POST",
     );
     await version
-      .getByRole("button", { name: "Отправить новую версию", exact: true })
+      .getByRole("button", { name: /^Отправить версию \d+ клиенту · .+$/, exact: true })
       .click();
     let result = await response;
     assert.equal(result.status(), 201);
@@ -609,7 +621,7 @@ try {
         r.request().method() === "POST",
     );
     await version
-      .getByRole("button", { name: "Отправить новую версию", exact: true })
+      .getByRole("button", { name: /^Отправить версию \d+ клиенту · .+$/, exact: true })
       .click();
     result = await response;
     assert.equal(
@@ -673,7 +685,7 @@ try {
         r.request().method() === "POST",
     );
     await version
-      .getByRole("button", { name: "Отправить новую версию", exact: true })
+      .getByRole("button", { name: /^Отправить версию \d+ клиенту · .+$/, exact: true })
       .click();
     result = await response;
     assert.equal(result.status(), 201);
@@ -698,6 +710,7 @@ try {
       String(sa.id),
     );
     const resultBefore = posts.length;
+    await form.locator("#upload-for-review").check();
     await form.locator("button[type=submit]").click();
     await page.waitForFunction(() => {
       const form = document.querySelector("#upload-file-form");

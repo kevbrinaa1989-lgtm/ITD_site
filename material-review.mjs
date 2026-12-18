@@ -1,5 +1,15 @@
 const iso = (value) => (value == null ? null : new Date(value).toISOString());
+// A pin stays on its original drawing. Its return belongs to the reviewed correction.
+export function activeReopen(db, materialId, versionId) {
+  return db.prepare(`SELECT e.id,e.noteId,e.body,e.createdAt,u.name AS actorName
+    FROM approval_notes n JOIN approval_note_events e ON e.noteId=n.id
+    JOIN users u ON u.id=e.actorId
+    WHERE n.materialId=? AND n.status='reopened' AND e.type='reopened' AND e.versionId=?
+    ORDER BY e.id DESC LIMIT 1`).get(materialId, versionId);
+}
 export function decorateReviewFiles(db, files) {
+  const documentCard = db.prepare(`SELECT title,kind,COALESCE(docNumber,'') AS number,
+    COALESCE(docDate,'') AS date FROM document_cards WHERE fileId=?`);
   const query =
     db.prepare(`SELECT v.materialId,m.title,v.id AS versionId,v.versionNumber,v.status,v.revision,
     (SELECT original.name FROM review_versions first JOIN files original ON original.id=first.fileId
@@ -47,13 +57,29 @@ export function decorateReviewFiles(db, files) {
     return revision;
   }
   return files.map((file) => {
+    if (file.category === "document")
+      file = {
+        ...file,
+        document: documentCard.get(file.id) ?? {
+          title: file.name.replace(/\.[^.]+$/, ""), kind: "Документ", number: "", date: "",
+        },
+      };
     const review = query.get(file.id);
     if (!review) return file;
     const history = decisionEvents.all(review.materialId, review.versionId);
     const lastDecision = history.findLast(e => e.type !== "approval_cancelled")?.type ??
       (["approved", "changes_requested"].includes(review.status) ? review.status : null);
     const correctionApprovalRevision = confirmedReturnRevision(review, history.at(-1));
+    const pending = review.isCurrent && review.status === "pending_approval";
+    const reopened = pending && activeReopen(db, review.materialId, review.versionId);
+    const correctionsConfirmed = pending && review.versionNumber > 1 && !reopened &&
+      db.prepare(`SELECT 1 FROM approval_notes n JOIN approval_note_events e ON e.noteId=n.id
+        WHERE n.materialId=? AND e.versionId=? AND e.type='confirmed'
+        AND NOT EXISTS (SELECT 1 FROM approval_notes a WHERE a.materialId=n.materialId AND a.status<>'confirmed')
+        LIMIT 1`).get(review.materialId, review.versionId);
     return { ...file, review: { ...review, isCurrent: !!review.isCurrent, lastDecision,
+      ...(reopened && { reopenedNoteId: reopened.noteId, reopenedEventId: reopened.id }),
+      ...(correctionsConfirmed && { correctionsConfirmed: true }),
       decisionHistory: history.map(({ type, createdAt }) => ({ type, createdAt })),
       canApproveAfterCorrection: correctionApprovalRevision !== null, correctionApprovalRevision } };
   });
@@ -190,10 +216,6 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
     };
   }
   const eventSelect = `SELECT e.id,e.projectId,e.stageId,e.materialId,e.versionId,e.actorId,e.type,e.body,e.createdAt,u.name AS actorName,u.role AS actorRole,v.versionNumber FROM review_events e JOIN users u ON u.id=e.actorId JOIN review_versions v ON v.id=e.versionId`;
-  const event = (id) => {
-    const e = get(eventSelect + " WHERE e.id=?", id);
-    return e && { ...e, createdAt: iso(e.createdAt) };
-  };
   function addEvent(m, v, user, type, body = "", notify = null) {
     const timestamp = now(),
       id = Number(
@@ -292,9 +314,11 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
     if (b.review === false && ("materialId" in b || "expectedVersionId" in b))
       fail(400, "Некорректный запрос новой версии");
     if (user.role !== "admin") fail(403, "Нет доступа");
-    access(projectId, user, fail);
+    const project = access(projectId, user, fail);
+    if (project.clientId == null)
+      fail(409, "Назначьте клиента проекта, чтобы отправить файлы на согласование");
     if (
-      b.category !== "result" ||
+      !["result", "document"].includes(b.category) ||
       (b.stageId != null &&
         (!Number.isSafeInteger(b.stageId) ||
           !get(
@@ -303,7 +327,7 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
             projectId,
           )))
     )
-      fail(400, "Для согласования выберите результат и этап проекта");
+      fail(400, "Проверьте категорию файла и выбранный этап проекта");
     if ("materialId" in b || "expectedVersionId" in b) {
       if (
         !Number.isSafeInteger(b.materialId) ||
@@ -316,6 +340,8 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
       const current = latest(m.id);
       if (current.id !== b.expectedVersionId)
         fail(409, "Текущая версия изменилась. Обновите данные");
+      if (get("SELECT category FROM files WHERE id=?", current.fileId).category !== b.category)
+        fail(400, "Новая версия должна сохранять категорию исходного файла");
       return { materialId: m.id, expectedVersionId: current.id };
     }
     return { materialId: null };
@@ -323,12 +349,15 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
   function attachFile(fileId, b, projectId, user, fail, options = {}) {
     const plan = validateUpload(b, projectId, user, fail);
     if (!plan) return null;
-    const file = get("SELECT * FROM files WHERE id=?", fileId);
+    const file = get(
+      "SELECT f.*,d.title AS documentTitle FROM files f LEFT JOIN document_cards d ON d.fileId=f.id WHERE f.id=?",
+      fileId,
+    );
     if (
       !file ||
       file.projectId !== projectId ||
       file.stageId !== (b.stageId ?? null) ||
-      file.category !== "result"
+      file.category !== b.category
     )
       fail(400, "Файл не соответствует материалу");
     if (get("SELECT id FROM review_versions WHERE fileId=?", fileId))
@@ -341,7 +370,7 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
           "INSERT INTO review_materials(projectId,stageId,title,createdAt) VALUES(?,?,?,?)",
           projectId,
           b.stageId ?? null,
-          file.name,
+          file.documentTitle || (file.category === "document" ? file.name.replace(/\.[^.]+$/, "") : file.name),
           now(),
         ).lastInsertRowid,
       );
@@ -366,10 +395,10 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
       user,
       previous ? "version_uploaded" : "submitted",
       "",
-      options.notify === false ? null : "client",
+      options.batch ? null : "client",
     );
     if (previous) addEvent(m, v, user, "version_replaced");
-    deriveStage(m.stageId);
+    if (!options.batch) deriveStage(m.stageId);
     return decorateReviewFiles(db, [{ id: fileId }])[0].review;
   }
   const notificationSelect = `SELECT n.id,n.readAt,e.type,e.body,e.projectId,p.title AS projectTitle,e.stageId,e.materialId,e.versionId,m.title AS materialTitle,v.versionNumber,u.name AS actorName,e.createdAt FROM review_notifications n JOIN review_events e ON e.id=n.eventId JOIN projects p ON p.id=e.projectId JOIN review_materials m ON m.id=e.materialId JOIN review_versions v ON v.id=e.versionId JOIN users u ON u.id=e.actorId`;
@@ -386,7 +415,8 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
       createdAt: iso(n.createdAt),
       readAt: iso(n.readAt),
     }));
-  async function handle({ req, res, path, method, user, body, json, fail }) {
+  async function handle({ req, res, path, method, user, body, json, fail, remarkAttachments }) {
+    const eventDetails = e => ({...e, createdAt: iso(e.createdAt), attachments: remarkAttachments.attachedTo("eventId", e.id)});
     const supported =
       /^\/api\/(?:projects\/\d+\/materials|materials\/\d+|material-versions\/\d+\/(?:decision|comments|cancel|view)|files\/\d+\/review|notifications(?:\/\d+\/read)?)$/.test(
         path,
@@ -442,7 +472,7 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
         events: all(
           eventSelect + " WHERE e.materialId=? ORDER BY e.id",
           m.id,
-        ).map((e) => ({ ...e, createdAt: iso(e.createdAt) })),
+        ).map(eventDetails),
       });
       return true;
     }
@@ -508,9 +538,18 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
           return;
         }
         if (action === "comments") {
-          strict(b, ["text"], fail);
+          strict(b, ["text", "attachments"], fail);
           if (!validText(b.text))
             fail(400, "Напишите комментарий до 4000 символов");
+          const {files, prior} = remarkAttachments.immediate(b.attachments, id, user);
+          if (prior) {
+            const previous = get("SELECT * FROM review_events WHERE id=?", prior.eventId);
+            if (previous.type !== "comment" || previous.actorId !== user.id || previous.body !== b.text.trim() ||
+                get("SELECT eventId FROM approval_general_remarks WHERE eventId=?", previous.id))
+              fail(409, "Эти вложения уже отправлены с другим комментарием");
+            eventId = previous.id;
+            return;
+          }
           eventId = addEvent(
             m,
             v,
@@ -519,6 +558,7 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
             b.text.trim(),
             user.role === "admin" ? "client" : "admin",
           );
+          remarkAttachments.publish(files, eventId);
           return;
         }
         if (action === "decision" && user.role !== "client")
@@ -605,7 +645,7 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
       json(
         res,
         200,
-        viewResult ?? { version: version(id, user), event: event(eventId) },
+        viewResult ?? { version: version(id, user), event: eventDetails(get(eventSelect + " WHERE e.id=?", eventId)) },
       );
       return true;
     }
@@ -618,6 +658,7 @@ export function initMaterialReview({ db, now = Date.now, validatePreview }) {
     latest,
     addEvent,
     deriveStage,
+    throttle,
     validateUpload,
     attachFile,
     transaction,

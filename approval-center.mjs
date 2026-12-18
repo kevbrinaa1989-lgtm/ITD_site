@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { buffer } from "node:stream/consumers";
 import { PDFDocument } from "pdf-lib";
 import PDFKit from "pdfkit";
 const hash = (value) =>
@@ -19,6 +20,7 @@ const parse = (s) => JSON.parse(s);
 export function initApprovalCenter({
   db,
   review,
+  remarkAttachments,
   readFile,
   previewCheck,
   fontPath,
@@ -89,13 +91,13 @@ export function initApprovalCenter({
        LEFT JOIN review_versions v ON v.id=e.versionId AND v.materialId=?
        WHERE e.noteId=? ORDER BY e.id`,
       note.materialId, note.id,
-    );
+    ).map(e => ({...e, attachments: remarkAttachments.attachedTo("noteEventId", e.id)}));
     const lastFix = history.findLast((event) => event.type === "fixed");
     const correction = lastFix?.actorRole === "admin" && lastFix.versionNumber &&
       ["fixed", "confirmed"].includes(note.status)
       ? lastFix : null;
     return {
-      ...note, history,
+      ...note, history, attachments: remarkAttachments.attachedTo("noteId", note.id),
       correctionVersionId: correction?.versionId ?? null,
       correctionVersionNumber: correction?.versionNumber ?? null,
       correctionExplanation: correction?.body ?? null,
@@ -161,7 +163,7 @@ export function initApprovalCenter({
       // Older decisions could reuse the first pin as their reason for returning the material.
       const returnComments = (comments.get(id) || []).filter((c) =>
         c.standalone || !markers.some((n) => n.versionId === c.versionId && n.body.trim() === c.body.trim()),
-      );
+      ).map(c => ({...c, attachments: remarkAttachments.attachedTo("eventId", c.id)}));
       return {
         ...m,
         versions,
@@ -231,6 +233,7 @@ export function initApprovalCenter({
     )
       fail(400, "Некорректный черновик");
     const ids = new Set();
+    const attachmentIds = new Set();
     for (const e of b.entries) {
       if (!e || typeof e !== "object" || Array.isArray(e))
         fail(400, "Некорректное решение");
@@ -240,8 +243,10 @@ export function initApprovalCenter({
         "expectedRevision",
         "decision",
         "afterCorrection",
+        "acceptedReopen",
         "comment",
         "separateComment",
+        "attachments",
         "markers",
       ]);
       if (
@@ -269,6 +274,10 @@ export function initApprovalCenter({
         fail(400, "Некорректное решение или комментарий");
       if (e.afterCorrection !== undefined && (!int(e.afterCorrection) || e.decision !== "approved"))
         fail(400, "Повторное согласование должно относиться к принятому исправлению.");
+      if (e.acceptedReopen !== undefined && (!int(e.acceptedReopen) || e.decision !== "approved"))
+        fail(400, "Укажите возврат, который вы проверили перед согласованием.");
+      if (e.attachments !== undefined)
+        e.attachments = remarkAttachments.draftFiles(e.attachments, v.id, user, attachmentIds);
       if (!Array.isArray(e.markers) || e.markers.length > 100)
         fail(400, "Не более 100 замечаний к материалу");
       const count =
@@ -286,7 +295,7 @@ export function initApprovalCenter({
         fail(400, "Маркеры доступны только на изображениях и PDF");
       for (const n of e.markers) {
         if (!n || typeof n !== "object") fail(400, "Некорректный маркер");
-        strict(n, ["page", "x", "y", "body"]);
+        strict(n, ["page", "x", "y", "body", "attachments"]);
         if (
           !int(n.page) ||
           n.page > count ||
@@ -297,6 +306,8 @@ export function initApprovalCenter({
           !text(n.body)
         )
           fail(400, "Проверьте страницу, координаты и текст замечания");
+        if (n.attachments !== undefined)
+          n.attachments = remarkAttachments.draftFiles(n.attachments, v.id, user, attachmentIds);
       }
     }
     const pos = b.position;
@@ -464,6 +475,7 @@ export function initApprovalCenter({
           decision: e?.decision || null,
           existingStatus: m.currentVersion.status,
           comment: e?.comment || "",
+          ...(e?.attachments?.length ? {attachments: e.attachments} : {}),
           notes: notes(m.id),
           markers: (e?.markers || []).map((n, i) => ({
             ...n,
@@ -479,19 +491,13 @@ export function initApprovalCenter({
       }),
     };
   }
-  function pdfReport(res, s) {
+  function pdfReport(s) {
     const doc = new PDFKit({
       size: "A4",
       margin: 44,
       bufferPages: true,
       info: { Title: `ITD Studio — ведомость, раунд ${s.roundNumber}` },
     });
-    res.writeHead(200, {
-      "Content-Type": "application/pdf",
-      "Content-Disposition": 'attachment; filename="approval-statement.pdf"',
-      "Cache-Control": "no-store",
-    });
-    doc.pipe(res);
     doc.font(fontPath).fontSize(20).text("ITD Studio · Ведомость согласования");
     doc
       .fontSize(11)
@@ -502,6 +508,13 @@ export function initApprovalCenter({
     const labels = {
       approved: "Согласовано",
       changes_requested: "На доработку",
+    };
+    const noteLabels = {
+      open: "Открыто",
+      fixed: "Исправлено дизайнером",
+      confirmed: "Подтверждено клиентом",
+      reopened: "Повторная доработка",
+      reply: "Ответ на замечание",
     };
     const counts = { approved: 0, changes_requested: 0, undecided: 0 };
     s.materials.forEach((m) => counts[m.decision || "undecided"]++);
@@ -530,17 +543,26 @@ export function initApprovalCenter({
         .lineTo(550, doc.y - 6)
         .strokeColor("#d8d2c8")
         .stroke();
+      const writeFiles = files => {
+        for (const f of files || []) doc.text(`Вложение: ${f.name}`, 44, doc.y, {width:507});
+      };
       if (m.comment) doc.text(m.comment, 44, doc.y, { width: 507 });
-      for (const n of m.markers || [])
+      writeFiles(m.attachments);
+      for (const n of m.markers || []) {
         doc.text(
           `Маркер ${n.number || m.markers.indexOf(n) + 1} · стр. ${n.page} · (${n.x.toFixed(3)}, ${n.y.toFixed(3)}): ${n.body}`,
         );
+        writeFiles(n.attachments);
+      }
       for (const n of m.notes || []) {
         doc.text(
-          `Замечание №${n.id}, v${n.versionNumber}, стр. ${n.page}: ${n.body} [${n.status}]`,
+          `Замечание №${n.number ?? n.id}, v${n.versionNumber}, стр. ${n.page}: ${n.body} [${noteLabels[n.status] || "Статус не указан"}]`,
         );
-        for (const e of n.history)
-          doc.text(`${e.actorName}: ${e.type} — ${e.body}`);
+        writeFiles(n.attachments);
+        for (const e of n.history) {
+          doc.text(`${e.actorName}${e.versionNumber ? " · v" + e.versionNumber : ""}: ${noteLabels[e.type] || "Изменение замечания"} — ${e.body}`);
+          writeFiles(e.attachments);
+        }
       }
       doc.moveDown();
     }
@@ -550,10 +572,12 @@ export function initApprovalCenter({
         "Внутренняя фиксация действий в системе. Не является электронной подписью.",
       );
     doc.end();
+    return doc;
   }
   async function handle({ req, res, path, method, url, user, body, json }) {
     if (!path.startsWith("/api/approval-center/")) return false;
     if (!user) fail(401, "Войдите в кабинет");
+    if (await remarkAttachments.handle({req,res,path,method,user,body,json})) return true;
     let match = path.match(
       /^\/api\/approval-center\/projects\/(\d+)\/stages\/(\d+)(?:\/(draft|submit|approve-stage|publish))?$/,
     );
@@ -573,6 +597,7 @@ export function initApprovalCenter({
                   m.id === e.materialId &&
                   m.currentVersion.id === e.versionId &&
                   m.currentVersion.revision === e.expectedRevision &&
+                  (e.decision !== "approved" || e.acceptedReopen === m.currentVersion.file.review.reopenedEventId) &&
                   (e.afterCorrection === undefined || e.afterCorrection === m.correctionApprovalRevision),
               ),
           )
@@ -594,19 +619,19 @@ export function initApprovalCenter({
       scopeAccess(pid, scope, user);
       if (action === "publish" && method === "POST") {
         if (user.role !== "admin") fail(403, "Пакет направляет студия");
-        strict(b, ["fileIds", "operationId", "confirm"]);
+        strict(b, ["fileIds", "operationId", "confirm", "expectedClientId"]);
         if (
           !text(b.operationId, 100) ||
           b.confirm !== true ||
           !Array.isArray(b.fileIds) ||
           b.fileIds.length < 1 ||
-          b.fileIds.length > 100 ||
+          ("expectedClientId" in b && b.expectedClientId !== null && !int(b.expectedClientId)) ||
           b.fileIds.some((id) => !int(id)) ||
           new Set(b.fileIds).size !== b.fileIds.length
         )
           fail(
             400,
-            "Выберите от 1 до 100 разных файлов и подтвердите отправку",
+            "Выберите файлы и подтвердите отправку клиенту проекта",
           );
         const requestHash = hash([pid, scope, b]);
         const result = review.transaction(() => {
@@ -620,19 +645,16 @@ export function initApprovalCenter({
               fail(409, "Операция уже использована");
             return parse(old.result);
           }
-          const files = b.fileIds.map((id) =>
-            get("SELECT * FROM files WHERE id=?", id),
+          const project = scopeAccess(pid, scope, user);
+          if ("expectedClientId" in b && b.expectedClientId !== project.clientId)
+            fail(409, "Клиент проекта изменился. Обновите список и проверьте получателя");
+          const files = all(
+            `SELECT f.id,f.category,f.stageId FROM json_each(?) selected JOIN files f ON f.id=selected.value
+             WHERE f.projectId=? AND f.stageId IS ? AND f.category IN ('result','document')
+             AND NOT EXISTS(SELECT 1 FROM review_versions v WHERE v.fileId=f.id) ORDER BY selected.key`,
+            JSON.stringify(b.fileIds), pid, scope || null,
           );
-          if (
-            files.some(
-              (f) =>
-                !f ||
-                f.projectId !== pid ||
-                (f.stageId || 0) !== scope ||
-                f.category !== "result" ||
-                review.isLinked(f.id),
-            )
-          )
+          if (files.length !== b.fileIds.length)
             fail(
               409,
               "Один из файлов перемещён, уже направлен или не относится к выбранному разделу. Пакет не отправлен",
@@ -640,13 +662,14 @@ export function initApprovalCenter({
           const materials = files.map((f) =>
             review.attachFile(
               f.id,
-              { review: true, category: "result", stageId: f.stageId },
+              { review: true, category: f.category, stageId: f.stageId },
               pid,
               user,
               fail,
-              { notify: false },
+              { batch: true },
             ),
           );
+          review.deriveStage(scope || null);
           const first = review.material(materials[0].materialId, user);
           review.addEvent(
             first,
@@ -674,9 +697,9 @@ export function initApprovalCenter({
       }
       if (user.role !== "client") fail(403, "Решение принимает клиент проекта");
       if (action === "draft" && method === "PUT") {
-        const payload = validateDraft(b, pid, scope, user);
         const result = review.transaction(() => {
           const old = draft(pid, scope, user);
+          const payload = validateDraft(b, pid, scope, user);
           if (
             old.revision === b.expectedRevision + 1 &&
             JSON.stringify(payload) ===
@@ -688,6 +711,7 @@ export function initApprovalCenter({
               409,
               "Черновик изменён в другой вкладке. Обновите данные; ваши изменения пока не отправлены",
             );
+          remarkAttachments.replaceDraft(old.entries, payload.entries);
           run(
             "INSERT INTO approval_drafts VALUES(?,?,?,?,?,?) ON CONFLICT(userId,projectId,scope) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,updatedAt=excluded.updatedAt",
             user.id,
@@ -699,6 +723,7 @@ export function initApprovalCenter({
           );
           return draft(pid, scope, user);
         });
+        remarkAttachments.clearDiscarded();
         json(res, 200, result);
         return true;
       }
@@ -739,7 +764,7 @@ export function initApprovalCenter({
           const entries = d.entries.filter(
             (e) =>
               e.decision ||
-              (!b.decisionsOnly && (e.markers.length || e.comment.trim())),
+              (!b.decisionsOnly && (e.markers.length || e.comment.trim() || e.attachments?.length)),
           );
           if (!entries.length)
             fail(400, "Нет подготовленных решений или замечаний");
@@ -762,10 +787,12 @@ export function initApprovalCenter({
                 409,
                 `Материал №${e.materialId}: версия или решение изменились. Пакет целиком не отправлен`,
               );
+            if (e.decision === "approved" && e.acceptedReopen !== v.file.review.reopenedEventId)
+              fail(409, `«${v.file.name}» · v${v.versionNumber}: после подготовки решения изменились замечания. Проверьте их перед согласованием.`);
             if (e.afterCorrection !== undefined) {
               if (v.status !== "changes_requested" || !m.canApproveAfterCorrection ||
                   e.afterCorrection !== m.correctionApprovalRevision)
-                fail(409, `«${m.title}»: замечания или исправление изменились. Откройте материал и заново проверьте решение.`);
+                fail(409, `«${v.file.name}» · v${v.versionNumber}: замечания или исправление изменились. Откройте материал и заново проверьте решение.`);
             } else if (v.status !== "pending_approval") {
               fail(409, `Материал №${e.materialId}: решение уже отправлено. Проверьте текущую версию.`);
             }
@@ -783,6 +810,8 @@ export function initApprovalCenter({
               );
             if (e.decision === "changes_requested" && !text(e.comment) && !e.markers.length)
               fail(400, `Материал №${e.materialId}: требуется пояснение`);
+            if (e.attachments?.length && !text(e.comment))
+              fail(400, `«${m.title}»: напишите текст замечания к вложенным файлам`);
           }
           const previous = get(
             "SELECT * FROM approval_packages WHERE projectId=? AND scope=? ORDER BY id DESC LIMIT 1",
@@ -835,8 +864,9 @@ export function initApprovalCenter({
               eventId = review.addEvent(m, v, user, e.decision, reason);
             } else if (comment)
               eventId = review.addEvent(m, v, user, "comment", e.comment);
-            if (comment && (e.separateComment || comment !== e.markers[0]?.body.trim()))
+            if (comment && (e.separateComment || e.attachments?.length || comment !== e.markers[0]?.body.trim()))
               run("INSERT INTO approval_general_remarks(eventId) VALUES(?)", eventId);
+            remarkAttachments.publish(e.attachments, eventId);
             for (const n of e.markers) {
               const nid = Number(
                 run(
@@ -865,7 +895,8 @@ export function initApprovalCenter({
                 v.id,
                 now(),
               );
-              review.addEvent(m, v, user, "annotation", n.body);
+              const markerEventId = review.addEvent(m, v, user, "annotation", n.body);
+              remarkAttachments.publish(n.attachments, markerEventId, {noteId: nid});
             }
           }
           const first = materials.find((m) => m.id === entries[0].materialId);
@@ -1062,7 +1093,7 @@ export function initApprovalCenter({
     match = path.match(/^\/api\/approval-center\/notes\/(\d+)\/events$/);
     if (match && method === "POST") {
       const b = await body(req);
-      strict(b, ["type", "body", "expectedRevision", "versionId"]);
+      strict(b, ["type", "body", "expectedRevision", "versionId", "attachments"]);
       if (
         !text(b.body) ||
         !Number.isSafeInteger(b.expectedRevision) || b.expectedRevision < 0 ||
@@ -1083,6 +1114,15 @@ export function initApprovalCenter({
         const v = review.latest(m.id);
         if (b.versionId !== undefined && b.versionId !== v.id)
           fail(409, "Версия материала изменилась. Откройте актуальное исправление.");
+        const {files, prior} = remarkAttachments.immediate(b.attachments, v.id, user);
+        if (files.length && !["reply", "open", "reopened"].includes(b.type))
+          fail(400, "Вложения доступны для текстовых замечаний и ответов");
+        if (prior) {
+          const previous = prior.noteEventId && get("SELECT * FROM approval_note_events WHERE id=?", prior.noteEventId);
+          if (previous?.noteId !== n.id || previous.type !== b.type || previous.body !== b.body)
+            fail(409, "Эти вложения уже отправлены с другим замечанием");
+          return {ok:true, replayed:true};
+        }
         if (b.type === "confirmed") {
           const note = noteDetails(n);
           const last = note.history.at(-1);
@@ -1096,6 +1136,13 @@ export function initApprovalCenter({
           requireCorrectionView(v, user);
           if (replay) return { ok: true, replayed: true };
         } else if (n.revision !== b.expectedRevision) {
+          // A lost response can be retried without an attachment identifying the original request.
+          if (b.type === "reopened" && n.status === "reopened" && !files.length &&
+              n.revision === b.expectedRevision + 1) {
+            const last = noteDetails(n).history.at(-1);
+            if (last?.type === b.type && last.actorId === user.id && last.versionId === v.id &&
+                last.body === b.body && !last.attachments.length) return { ok: true, replayed: true };
+          }
           fail(409, "Замечание изменилось. Откройте его заново.");
         }
         const status = b.type === "reply" ? n.status : b.type;
@@ -1116,7 +1163,7 @@ export function initApprovalCenter({
             "UPDATE stages SET status='changes_requested' WHERE id=? AND status IN ('approved','completed')",
             m.stageId,
           );
-        run(
+        const noteEventId = run(
           "INSERT INTO approval_note_events(noteId,actorId,type,body,versionId,createdAt) VALUES(?,?,?,?,?,?)",
           n.id,
           user.id,
@@ -1124,8 +1171,8 @@ export function initApprovalCenter({
           b.body,
           v.id,
           now(),
-        );
-        review.addEvent(
+        ).lastInsertRowid;
+        const eventId = review.addEvent(
           m,
           v,
           user,
@@ -1133,6 +1180,7 @@ export function initApprovalCenter({
           b.body,
           user.role === "admin" ? "client" : "admin",
         );
+        remarkAttachments.publish(files, eventId, {noteEventId});
         if (b.type !== "confirmed") review.deriveStage(m.stageId);
         return { ok: true };
       });
@@ -1145,8 +1193,28 @@ export function initApprovalCenter({
       if (!p) fail(404, "Ведомость не найдена");
       review.access(p.projectId, user, fail);
       const s = parse(p.snapshot);
-      if (match[2]) pdfReport(res, s);
-      else json(res, 200, { id: p.id, ...s });
+      if (match[2]) {
+        let bytes;
+        try {
+          bytes = await buffer(pdfReport(s));
+        } catch {
+          res.writeHead(500, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          res.end("Не удалось сформировать PDF-ведомость. Решения сохранены. Обновите страницу, чтобы повторить скачивание, или вернитесь в кабинет.");
+          return true;
+        }
+        req.itdRecheckSession?.();
+        review.access(p.projectId, user, fail);
+        res.writeHead(200, {
+          "Content-Type": "application/pdf",
+          "Content-Length": bytes.length,
+          "Content-Disposition": 'attachment; filename="approval-statement.pdf"',
+          "Cache-Control": "no-store",
+        });
+        res.end(bytes);
+      } else json(res, 200, { id: p.id, ...s });
       return true;
     }
     fail(404, "Маршрут не найден");

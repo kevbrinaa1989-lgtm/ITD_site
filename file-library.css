@@ -117,23 +117,67 @@
 #app-view .library-sort {
   margin: 0;
 }
-#app-view #library-album-toggle {
-  min-height: 44px;
-  font-size: var(--text-small);
-}
-#panel-files:has(#project-gallery:not([hidden])) .library-options {
-  padding-bottom: 12px;
-}
-#panel-files:has(.album-hero-media:only-child) .library-sort {
-  display: none;
-}
-#app-view #panel-files:has(#project-gallery:not([hidden])) #library-album-toggle {
-  padding: 8px 14px;
-  border: 1px solid var(--line);
+#app-view #library-publication {
+  margin: 0 0 24px;
+  padding: 12px 18px;
+  border-left: 3px solid #506954;
   background: var(--paper);
+}
+#app-view .library-publication-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+#app-view .library-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 44px;
+  margin: 0;
+  cursor: pointer;
   color: var(--ink);
   font-size: var(--text-small);
   font-weight: 600;
+}
+#app-view .library-choice input {
+  flex: none;
+  width: 19px;
+  height: 19px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: #405d49;
+  cursor: inherit;
+}
+#app-view .library-draft-choice {
+  align-self: flex-start;
+  font-weight: 500;
+}
+#app-view .library-draft-choice:has(input:checked) {
+  color: #36553e;
+}
+#app-view #library-publish {
+  min-height: 44px;
+  margin-left: auto;
+  padding: 10px 18px;
+  border: 1px solid #405d49;
+  background: #405d49;
+  color: #fff;
+  font-size: var(--text-small);
+}
+#app-view #library-publish:disabled {
+  background: var(--paper);
+  border-color: var(--line);
+  color: var(--muted);
+  opacity: 1;
+}
+#app-view #library-selection-count,
+#app-view #library-publication-info {
+  margin: 2px 0;
+  color: var(--muted);
+  font-size: var(--text-small);
+  line-height: 1.5;
 }
 #app-view .library-results-count {
   margin: 10px 0 28px;
@@ -644,9 +688,9 @@ body[data-section="files"] #project-heading .project-actions {
   #app-view .library-sort select {
     width: 100%;
   }
-  #app-view #library-album-toggle {
-    font-size: var(--text-caption);
-  }
+  #app-view #library-publication { padding: 10px 12px; }
+  #app-view #library-publish { width: 100%; margin-left: 0; }
+  #app-view #library-publication-info { margin-top: 8px; }
   #app-view .library-grid {
     gap: 24px 16px;
   }

@@ -21,7 +21,23 @@
   };
   const revisionSaved = "Правки сохранены в черновик. Дизайнер увидит их после отправки пакета";
   const maxMarkers = 100;
+  const compactLayout = matchMedia("(max-width: 767px), (max-width: 950px) and (max-height: 500px) and (orientation: landscape)");
+  compactLayout.addEventListener("change", () => {
+    if (active && comparison && version()) {
+      const settings = viewHost.querySelector(".ac-compare-settings");
+      if (settings) settings.open = !compactLayout.matches;
+      const slider = viewHost.querySelector(".ac-comparison-slider");
+      if (slider) {
+        slider.hidden = compactLayout.matches;
+        resetOverlay(viewHost.querySelector(".ac-compare"));
+      }
+      updateCorrectionChecks(version());
+      updateFooter();
+    }
+  });
   const date = (n) => new Date(n).toLocaleString("ru-RU");
+  const decisionForms = { one: "решение", few: "решения", many: "решений" };
+  const plurals = new Intl.PluralRules("ru");
   let hooks,
     project,
     scope = 0,
@@ -65,6 +81,7 @@
     saveChain = Promise.resolve(),
     saveError = null,
     operation = null,
+    submittingDraft = null,
     active = false,
     pendingOpen = null,
     waitingVersionChoice = null,
@@ -72,6 +89,7 @@
     returnToLibrary = null;
   const historyByMaterial = new Map();
   const pendingVersionReads = new Map();
+  const discussionDrafts = new Map();
   const admin = () => hooks?.getUser()?.role === "admin";
   function newOperationId() {
     if (crypto.randomUUID) return crypto.randomUUID();
@@ -85,15 +103,25 @@
   const displayTitle = (m) =>
     window.ITDUI.materialLabel({
       title: m.title,
-      file: { ...(m.versions[0]?.file || m.currentVersion.file), review: { materialId: m.id } },
-      stage: project?.stages.find((s) => s.id === m.stageId),
+      file: m.currentVersion.file,
+      originalName: m.versions[0]?.file.name,
     });
+  function versionLabel(m, v) {
+    const kind = v.id === m.currentVersion.id ? "Актуальная" : "Архивная";
+    return m.versions.length > 1 ? `${kind} · v${v.versionNumber}` : `v${v.versionNumber}`;
+  }
+  function historyVersion(m, event) {
+    const v = m.versions.find(x => x.versionNumber === event.versionNumber);
+    return v && m.versions.length > 1 ? `${versionLabel(m, v)} · ${v.file.name}` : `v${event.versionNumber}`;
+  }
   const current = () => data?.materials.find((m) => m.id === mid);
   const version = () =>
     current()?.versions.find((v) => v.id === vid) || current()?.currentVersion;
   const correctionStatus = () => admin() ? "Ожидает проверки клиента" : "Проверить исправления";
   const materialStatus = (m) => {
-    if (m.canApproveAfterCorrection) return admin() ? "Ожидает согласования клиента" : "Можно согласовать";
+    if (m.currentVersion.file.review.reopenedNoteId) return labels.reopened;
+    if (m.canApproveAfterCorrection || m.currentVersion.file.review.correctionsConfirmed)
+      return admin() ? "Ожидает согласования клиента" : "Можно согласовать";
     const v = m.currentVersion;
     return v.status === "pending_approval" && v.versionNumber > 1 ? correctionStatus() : labels[v.status];
   };
@@ -151,8 +179,13 @@
     return l;
   }
   function modal(title, build) {
+    const opener = document.activeElement;
+    const sourceFooter = opener?.closest(".ac-footer");
+    const sourceMaterial = mid;
+    const sourceVersion = vid;
     const d = el("dialog", undefined, "ac-dialog"),
       top = el("div", undefined, "ac-dialog-top");
+    d.setAttribute("aria-label", title);
     top.append(
       el("h2", title),
       button("Закрыть", () => d.close()),
@@ -160,10 +193,17 @@
     d.append(top);
     build(d);
     document.body.append(d);
-    const opener = document.activeElement;
     d.addEventListener("close", () => {
       d.remove();
-      opener?.focus();
+      if (document.querySelector("dialog[open]")) return;
+      if (opener?.isConnected) opener.focus();
+      else if (sourceFooter?.isConnected && mid === sourceMaterial && vid === sourceVersion) {
+        // Autosave rebuilds the footer. Its primary action can also change after a remark.
+        const actions = [...sourceFooter.querySelectorAll("button:not(:disabled)")];
+        const target = actions.find(b => b.textContent === opener.textContent)
+          || sourceFooter.querySelector(".ac-approve:not(:disabled)");
+        target?.focus({preventScroll:true});
+      }
     });
     d.showModal();
     return d;
@@ -215,6 +255,9 @@
             entries: structuredClone(data.draft.entries),
             position: structuredClone(data.draft.position),
           };
+        for (const e of payload.entries)
+          for (const remark of [e, ...e.markers])
+            if (remark.attachments) remark.attachments = attachmentRefs(remark.attachments);
         try {
           const result = await hooks.api(route() + "/draft", "PUT", payload);
           if (generation !== epoch) return;
@@ -293,6 +336,7 @@
     viewer = comparison = null;
   }
   function reset() {
+    discussionDrafts.clear();
     historyByMaterial.clear();
     pendingVersionReads.clear();
     waitingVersionChoice = null;
@@ -323,6 +367,7 @@
     saveChain = Promise.resolve();
     saveError = null;
     operation = null;
+    submittingDraft = null;
   }
   function setProject(p) {
     if (project?.id !== p?.id) {
@@ -476,7 +521,8 @@
       selectionCount = el("strong");
       selectionCount.setAttribute("role", "status");
       approveSelected = button("", bulkApprove, "ac-group-approve");
-      bulk.append(selectAll, selectionCount, clearSelection, approveSelected, selectionNotice);
+      bulk.append(selectAll, selectionCount, clearSelection, approveSelected,
+        el("small", "Выбор охватывает все материалы текущего фильтра."), selectionNotice);
     }
     listHost = el("div", undefined, "ac-list");
     left.append(
@@ -615,8 +661,10 @@
     build();
     beginScope(s);
     const work = root.querySelector(".ac-work");
+    work.hidden = false;
     work.inert = true;
     packageButton.disabled = true;
+    if (changing && !admin()) packageButton.textContent = "К отправке";
     let result;
     try {
       result = await hooks.api(route(s));
@@ -646,8 +694,10 @@
     if (scopeRequest !== generation || project?.id !== pid || !active ||
         (changing && root.dataset.openingStage !== String(s))) return;
     scope = s;
+    window.dispatchEvent(new CustomEvent("itd-stage-opened", { detail: {projectId: pid, stageId: s} }));
     dirty = saved = 0;
     saveError = null;
+    saveChain = Promise.resolve();
     operation = null;
     if (!context) {
       selected.clear();
@@ -716,10 +766,7 @@
           filter.dispatchEvent(new Event("change"));
         }
         const discussion = rail.querySelector(".ac-discussion");
-        if (discussion) {
-          discussion.open = context.discussionOpen;
-          discussion.querySelector("textarea").value = context.comment;
-        }
+        if (discussion) discussion.open = context.discussionOpen;
         for (const cls of context.openSections || []) {
           const section = rail.querySelector("." + cls);
           if (section) section.open = true;
@@ -742,7 +789,7 @@
     }
     if (result.conflicts.length)
       say(
-        "Есть черновики по изменённым версиям. Откройте замечания и проверьте новую версию.",
+        "Есть изменения после подготовки решения. Проверьте замечания и актуальную версию перед отправкой.",
       );
     updateFooter();
     return shown;
@@ -760,14 +807,14 @@
                 .toLocaleLowerCase("ru-RU")
                 .includes(query)) &&
             (filter === "all" ||
-              (filter === (m.canApproveAfterCorrection ? "pending_approval" : v.status) &&
+              (filter === (v.file.review.reopenedNoteId ? "changes_requested" : m.canApproveAfterCorrection ? "pending_approval" : v.status) &&
                 (filter !== "pending_approval" ||
                   !d?.decision ||
                   data.conflicts.includes(m.id))) ||
               (filter === "draft" && !!d?.decision) ||
               (filter === "new" &&
                 v.versionNumber > 1 &&
-                v.status === "pending_approval") ||
+                v.status === "pending_approval" && !v.file.review.reopenedNoteId && !v.file.review.correctionsConfirmed) ||
               (filter === "notes" && feedbackFor(m, v).count > 0) ||
               (filter === "fixed" &&
                 m.notes.some((n) => n.status === "fixed")) ||
@@ -851,7 +898,9 @@
         };
         const open = button("", () => showMaterial(m.id), "ac-material-open"),
           copy = el("span", undefined, "ac-row-copy");
-        copy.append(el("strong"), el("span", "", "ac-row-status"));
+        const heading = el("span");
+        heading.append(el("strong"), el("span", "", "ac-row-version"));
+        copy.append(heading, el("span", "", "ac-row-status"));
         open.append(window.ITDApprovalThumbnails.mount(v.file), copy);
         row.append(check, open);
       }
@@ -863,13 +912,16 @@
         .setAttribute("aria-current", m.id === mid ? "true" : "false");
       row.querySelector("strong").textContent =
         `${data.materials.indexOf(m) + 1}. ${displayTitle(m)}`;
+      row.querySelector(".ac-row-version").textContent = m.versions.length > 1 ? " · v" + v.versionNumber : "";
+      row.querySelector("button").title = `${versionLabel(m, v)} · ${v.file.name}`;
       const status = row.querySelector(".ac-row-status");
+      status.dataset.decision = draft?.decision || (v.file.review.reopenedNoteId ? "changes_requested" : v.status);
       status.classList.toggle(
         "is-ready",
         !!draft?.decision && !data.conflicts.includes(m.id),
       );
       status.textContent = data.conflicts.includes(m.id)
-        ? "Проверьте новую версию"
+        ? (draft?.versionId === v.id ? "Проверьте замечания" : "Проверьте новую версию")
         : draft?.decision
           ? draftLabels[draft.decision]
           : materialStatus(m);
@@ -882,6 +934,7 @@
   }
   async function showMaterial(id, requested, context) {
     if (busy) return false;
+    root.querySelector(".ac-intro h2").textContent = "Центр согласования";
     waitingVersionChoice = null;
     if (!id) {
       panel("viewer");
@@ -938,7 +991,7 @@
       nav = el("div", undefined, "ac-material-nav");
     const meta = el(
       "p",
-      `Материал ${data.materials.indexOf(m) + 1} из ${data.materials.length} · ${fileFormat(v.file)} · v${v.versionNumber}`,
+      `Материал ${data.materials.indexOf(m) + 1} из ${data.materials.length} · ${fileFormat(v.file)} · ${versionLabel(m, v)}`,
     );
     meta.title = v.file.name;
     const download = el("a", "Скачать оригинал");
@@ -984,7 +1037,7 @@
         "Версия",
         m.versions.map((x) => [
           x.id,
-          `v${x.versionNumber} · ${date(x.createdAt)}`,
+          `${versionLabel(m, x)} · ${date(x.createdAt)} · ${x.file.name}`,
         ]),
         vid,
         (value) => showMaterial(mid, +value),
@@ -994,7 +1047,7 @@
     tools.append(
       button("Сетка / список очереди", () => {
         listHost.classList.toggle("ac-grid");
-        if (matchMedia("(max-width: 767px)").matches) panel("list");
+        if (compactLayout.matches) panel("list");
       }),
       button("История и ведомости", showPackages),
       button("Готовность этапа", showStage),
@@ -1029,6 +1082,7 @@
     viewer = window.ITDApprovalViewer.mount(host, v, {
       markers,
       position,
+      onRetry: () => { if (displayed()) return showMaterial(m.id, v.id, captureView()); },
       showProgress: !admin(),
       onDisplay: () => {
         if (!displayed()) return;
@@ -1053,7 +1107,7 @@
         compose(request.index, n);
       },
       onPosition: (pos) => {
-        if (!displayed() || admin()) return;
+        if (!displayed() || admin() || data === submittingDraft || operation) return;
         const updated = { materialId: mid, versionId: vid, ...pos };
         if (
           Object.keys(updated).some(
@@ -1094,7 +1148,8 @@
     }
     if (!displayed()) return false;
     historyByMaterial.set(m.id, detail.events);
-    renderHistory();
+    if (admin() && v.id !== m.currentVersion.id && !rail.querySelector(".ac-discussion")) renderRail();
+    else renderHistory();
     return true;
   }
   function renderHistory() {
@@ -1107,8 +1162,9 @@
     for (const e of events) {
       const item = el("article", undefined, "ac-history-event");
       item.append(el("strong", window.ITDReview.eventName(e.type)),
-        el("small", `${e.actorName} · ${date(e.createdAt)} · v${e.versionNumber}`));
+        el("small", `${e.actorName} · ${date(e.createdAt)} · ${historyVersion(current(), e)}`));
       if (e.body) item.append(el("p", e.body));
+      showAttachments(item, e.attachments);
       history.append(item);
     }
     body.insertBefore(history, body.querySelector(".ac-properties"));
@@ -1171,6 +1227,143 @@
     details.append(el("summary", title));
     return details;
   }
+  function fileIdentity(file) {
+    const identity = el("span", undefined, "itd-file-card");
+    identity.append(window.ITDUI.fileCardContent(file));
+    return identity;
+  }
+  function attachmentLink(file) {
+    const link = el("a", undefined, "ac-file-download");
+    const action = window.ITDUI.icon("download");
+    action.classList.add("ac-download-icon");
+    link.append(fileIdentity(file), action);
+    link.setAttribute("aria-label", `Скачать ${file.name}`);
+    link.title = link.getAttribute("aria-label");
+    link.href = `/api/approval-center/attachments/${encodeURIComponent(file.id)}/download`;
+    link.download = file.name;
+    return link;
+  }
+  function attachmentRefs(files) {
+    return files.map(({ id }) => ({ id }));
+  }
+  function showAttachments(parent, files) {
+    if (!files?.length) return;
+    const list = el("ul", undefined, "ac-attachment-list");
+    list.setAttribute("aria-label", "Прикреплённые файлы");
+    for (const file of files) {
+      const item = el("li");
+      item.append(attachmentLink(file));
+      list.append(item);
+    }
+    parent.append(list);
+  }
+  function attachmentPicker(versionId, state, onChange, canAttach = () => true, discardPrivate = false) {
+    const owner = hooks.getUser(), projectId = project.id;
+    const box = el("div", undefined, "ac-attachments");
+    const choose = input("Прикрепить файлы", "file");
+    choose.field.multiple = true;
+    choose.field.accept = ".pdf,.png,.jpg,.jpeg,.webp,.txt,.docx,.xlsx,.zip";
+    choose.wrap.className = "ac-attachment-choice";
+    const hint = el("small", "До 10 МБ на файл");
+    const list = el("ul", undefined, "ac-attachment-list");
+    const message = el("p", undefined, "ac-attachment-message");
+    message.setAttribute("role", "status");
+    box.append(choose.wrap, hint, list, message);
+    const ready = () => {
+      if (state.pending) throw Error("Дождитесь завершения работы с файлами.");
+      if (state.failed?.length) throw Error("Повторите загрузку файла или уберите его из списка.");
+    };
+    function render() {
+      list.replaceChildren();
+      const row = (content, controls) => {
+        const item = el("li");
+        item.append(content, ...controls);
+        list.append(item);
+      };
+      for (const file of state.attachments || []) {
+        const remove = button("Убрать", async () => {
+          if (state.pending) return;
+          if (discardPrivate) {
+            state.pending = `Убираем ${file.name}…`;
+            state.refresh();
+            try { await hooks.api(`/api/approval-center/attachments/${file.id}`, "DELETE"); }
+            catch (error) {
+              state.notice = error.message;
+              return;
+            } finally {
+              state.pending = "";
+              state.refresh();
+            }
+          }
+          state.attachments = state.attachments.filter(f => f.id !== file.id);
+          onChange();
+          state.notice = "";
+          state.refresh();
+        });
+        remove.setAttribute("aria-label", `Убрать ${file.name}`);
+        remove.disabled = !!state.pending;
+        row(attachmentLink(file), [remove]);
+      }
+      for (const failure of state.failed || []) {
+        const retry = button("Повторить", () => upload([failure]));
+        const remove = button("Убрать", () => {
+          state.failed = state.failed.filter(f => f !== failure);
+          render();
+        });
+        retry.setAttribute("aria-label", `Повторить загрузку ${failure.file.name}`);
+        remove.setAttribute("aria-label", `Убрать ${failure.file.name}`);
+        retry.disabled = remove.disabled = !!state.pending;
+        row(el("span", `${failure.file.name} · ${failure.error}`, "ac-attachment-error"), [retry, remove]);
+      }
+      choose.field.disabled = !!state.pending || !canAttach();
+      message.textContent = state.pending || state.notice || (!canAttach() ? "Сначала напишите текст отметки." : "");
+    }
+    async function upload(items) {
+      if (state.pending || !canAttach()) return;
+      const validUser = () => hooks.getUser() === owner && project?.id === projectId;
+      for (const item of items) {
+        if (!validUser()) break;
+        state.pending = `Загружаем ${item.file.name}…`;
+        state.notice = "";
+        state.failed = (state.failed || []).filter(f => f !== item);
+        state.refresh();
+        try {
+          const encoded = await hooks.encodeFile(item.file);
+          if (!validUser()) break;
+          const { attachment } = await hooks.api(`/api/approval-center/versions/${versionId}/attachments`,
+            "POST", { operationId: item.operationId, ...encoded });
+          if (!validUser()) break;
+          if (!state.attachments.some(f => f.id === attachment.id)) state.attachments.push(attachment);
+          onChange();
+        } catch (error) {
+          item.error = error.message;
+          state.failed.push(item);
+        } finally {
+          state.pending = "";
+        }
+      }
+      state.refresh();
+    }
+    state.refresh = render;
+    choose.field.onchange = () => {
+      const items = Array.from(choose.field.files, file => ({ file, operationId: newOperationId() }));
+      choose.field.value = "";
+      void upload(items);
+    };
+    render();
+    return { box, ready, render };
+  }
+  function guardPendingDialog(dialog, state) {
+    const stop = event => {
+      if (!state.pending && !state.sending) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    dialog.addEventListener("cancel", stop);
+    dialog.addEventListener("click", event => {
+      if (event.target.closest("button")) stop(event);
+    }, true);
+  }
   function generalDraftText(draft) {
     // Older drafts copied the first pin into the general remark.
     const comment = draft.comment.trim();
@@ -1188,7 +1381,8 @@
     if (original && applies({ versionId: original.id, versionNumber: original.versionNumber })) {
       const source = { versionId: original.id, versionNumber: original.versionNumber };
       const general = generalDraftText(draft);
-      if (general) drafts.push({ ...source, body: general });
+      if (general || draft.attachments?.length)
+        drafts.push({ ...source, body: general, attachments: draft.attachments });
       const firstNumber = firstDraftMarkerNumber(m, original.id);
       draft.markers.forEach((marker, index) => {
         drafts.push({ ...source, ...marker, index, number: firstNumber + index });
@@ -1197,7 +1391,7 @@
     return {
       markers, comments, drafts, count: markers.length + comments.length + drafts.length,
       openReturn: v.id === m.currentVersion.id && !m.canApproveAfterCorrection &&
-        (v.status === "changes_requested" ||
+        (v.status === "changes_requested" || !!v.file.review.reopenedNoteId ||
           markers.some(n => n.versionId === v.id && (n.status === "open" || n.status === "reopened"))),
     };
   }
@@ -1206,6 +1400,7 @@
     card.append(el("strong", "Замечание к версии"), el("p", c.body, "ac-note-body"),
       el("small", `${c.authorName} · ${date(c.createdAt)}`),
       el("small", `v${c.versionNumber} · Без отметки на листе`));
+    showAttachments(card, c.attachments);
     return card;
   }
   function draftNoteCard(n, openInMaterial) {
@@ -1216,6 +1411,7 @@
     state.dataset.status = "draft";
     heading.append(el("strong", marked ? `Отметка ${n.number} · стр. ${n.page}` : "Общее замечание"), state);
     card.append(heading, el("p", n.body, "ac-note-body"));
+    showAttachments(card, n.attachments);
     if (openInMaterial) {
       card.append(button("Открыть замечание", openInMaterial));
       return card;
@@ -1236,6 +1432,9 @@
     if (!m) return;
     const { markers, comments, drafts, count, openReturn } = feedbackFor(m, v);
     const archived = vid !== m.currentVersion.id;
+    const archiveComment = archived && admin() && historyByMaterial.get(m.id)?.findLast(
+      event => event.versionId === v.id && event.actorRole === "client" && event.type === "comment",
+    );
     const top = el("div", undefined, "ac-rail-top"), heading = el("div"),
       body = el("div", undefined, "ac-rail-body");
     heading.append(el("h3", count ? `Замечания · ${count}` : "Замечания"),
@@ -1245,7 +1444,7 @@
       top.append(button("Замечания по всем материалам", () => showNoteQueue(""), "ac-stage-notes-link"));
     if (admin() && !archived)
       top.append(button("Загрузить исправленную версию", uploadVersion,
-        v.status === "changes_requested" ? "primary ac-upload-version" : "ac-upload-version"));
+        v.status === "changes_requested" || v.file.review.reopenedNoteId ? "primary ac-upload-version" : "ac-upload-version"));
     if (canDecide("approved") && m.notes.some(n => n.status === "confirmed" && n.correctionVersionId === vid))
       top.append(button("К решению по материалу", () => {
         panel("viewer");
@@ -1256,7 +1455,8 @@
       body.append(
         el(
           "p",
-          "Историческая версия — только просмотр. Решение по ней сохранено.",
+          archiveComment ? "Архивная версия. Решение сохранено. Вы можете ответить в обсуждении этой версии."
+            : "Историческая версия — только просмотр. Решение по ней сохранено.",
           "ac-warning",
         ),
         button("К текущей версии", () => showMaterial(mid)),
@@ -1345,7 +1545,7 @@
         body.append(
           el(
             "p",
-            d.afterCorrection
+            d.afterCorrection || (d.versionId === vid && d.decision === "approved" && d.acceptedReopen !== v.file.review.reopenedEventId)
               ? "После подготовки решения исправления изменились. Проверьте их и согласуйте материал заново."
               : "Черновик относится к прежней версии. Его текст сохранён. Проверьте новую версию; старые маркеры не переносятся.",
             "ac-warning",
@@ -1449,47 +1649,82 @@
       );
       body.insertBefore(properties, body.querySelector(".ac-view-history"));
     }
-    if (archived) {
+    if (archived && !archiveComment) {
       renderHistory();
       return;
     }
-    const comment = input("Комментарий к версии", "textarea");
+    let draft = discussionDrafts.get(v.id);
+    if (!draft) {
+      draft = { text: "", attachments: [] };
+      discussionDrafts.set(v.id, draft);
+    }
+    const comment = input("Комментарий к версии", "textarea", draft.text);
+    comment.field.oninput = () => { draft.text = comment.field.value; };
     comment.field.maxLength = 4000;
     const discussion = el("details", undefined, "ac-discussion");
-    discussion.append(
-      el("summary", "Написать комментарий к версии"),
-      comment.wrap,
-      button("Отправить комментарий сейчас", async () => {
+    discussion.append(el("summary", archiveComment ? `Ответить на комментарий к v${v.versionNumber}` : "Написать комментарий к версии"));
+    if (archiveComment) discussion.append(el("blockquote", archiveComment.body));
+    discussion.append(comment.wrap);
+    const picker = !admin() && attachmentPicker(v.id, draft, () => {}, undefined, true);
+    if (picker) discussion.append(picker.box);
+    const sendComment = button("Отправить комментарий сейчас", async () => {
+        if (draft.sending || vid !== v.id) return;
+        if (picker) picker.ready();
         if (!comment.field.value.trim()) throw Error("Напишите комментарий");
         const materialId = mid,
           generation = epoch;
-        await hooks.api(`/api/material-versions/${vid}/comments`, "POST", {
-          text: comment.field.value,
-        });
-        say("Комментарий отправлен и сохранён в истории");
-        comment.field.value = "";
-        const detail = await hooks.api(`/api/materials/${materialId}`);
-        if (generation === epoch) {
-          historyByMaterial.set(materialId, detail.events);
-          if (materialId === mid) renderHistory();
+        draft.text = comment.field.value;
+        draft.sending = true;
+        draft.syncForm();
+        try {
+          await hooks.api(`/api/material-versions/${v.id}/comments`, "POST", {
+            text: comment.field.value, attachments: attachmentRefs(draft.attachments),
+          });
+          draft.text = "";
+          draft.attachments = [];
+          draft.refresh?.();
+          if (!active || generation !== epoch || materialId !== mid || v.id !== vid) return;
+          say("Комментарий отправлен и сохранён в истории");
+        } finally {
+          draft.sending = false;
+          draft.syncForm();
         }
-      }),
-    );
+        const detail = await hooks.api(`/api/materials/${materialId}`);
+        if (active && generation === epoch && materialId === mid) {
+          historyByMaterial.set(materialId, detail.events);
+          renderHistory();
+          const history = rail.querySelector(".ac-history");
+          if (history) history.open = true;
+        }
+      });
+    discussion.append(sendComment);
+    draft.syncForm = () => {
+      sendComment.disabled = discussion.inert = !!draft.sending;
+      comment.field.value = draft.text;
+    };
+    draft.syncForm();
     // Keep the discussion and history together, ahead of administrative settings.
     body.insertBefore(discussion, body.querySelector(".ac-properties"));
     renderHistory();
+  }
+  function clearDecision(entry) {
+    entry.decision = null;
+    delete entry.afterCorrection;
+    delete entry.acceptedReopen;
   }
   function removeDecision(id) {
     if (busy) return;
     const e = data.draft.entries.find((x) => x.materialId === id);
     if (e) {
       if (advanceAfterSave?.mid === id) advanceAfterSave = null;
+      const v = data.materials.find(m => m.id === id)?.currentVersion;
       if (e.afterCorrection && !e.comment.trim() && !e.markers.length) {
         data.draft.entries = data.draft.entries.filter(item => item !== e);
         data.conflicts = data.conflicts.filter(materialId => materialId !== id);
+      } else if (e.versionId === v?.id && e.expectedRevision === v.revision) {
+        data.conflicts = data.conflicts.filter(materialId => materialId !== id);
       }
-      e.decision = null;
-      delete e.afterCorrection;
+      clearDecision(e);
       change();
       renderRail();
       renderList();
@@ -1505,20 +1740,18 @@
     if (next) return showMaterial(next.id);
     endOfQueue("Это последний материал в очереди.");
   }
+  function needsDecision(material) {
+    const version = material.currentVersion;
+    return !version.file.review.reopenedNoteId && (version.status === "pending_approval" || material.canApproveAfterCorrection) &&
+      (data.conflicts.includes(material.id) ||
+        !data.draft.entries.some(entry => entry.versionId === version.id && entry.decision));
+  }
   async function nextUndecided() {
     const items = data.materials,
       start = items.findIndex((m) => m.id === mid);
     for (let offset = 1; offset < items.length; offset++) {
       const m = items[(start + offset) % items.length];
-      if (
-        (m.currentVersion.status === "pending_approval" || m.canApproveAfterCorrection) &&
-        !data.draft.entries.some(
-          (e) =>
-            e.materialId === m.id &&
-            e.decision &&
-            !data.conflicts.includes(m.id),
-        )
-      ) {
+      if (needsDecision(m)) {
         if (!visible().some((x) => x.id === m.id)) {
           query = "";
           filter = "all";
@@ -1565,6 +1798,12 @@
   }
   function decide(decision) {
     if (busy || !canDecide(decision)) return;
+    const pending = entry();
+    if (pending?.attachments?.length && !generalDraftText(pending)) {
+      compose();
+      say("Напишите общее замечание к прикреплённым файлам.");
+      return;
+    }
     const v = version(),
       generation = epoch;
     incompleteVersion = confirmationError = null;
@@ -1607,6 +1846,9 @@
       if (decision === "approved" && current().canApproveAfterCorrection)
         e.afterCorrection = current().correctionApprovalRevision;
       else delete e.afterCorrection;
+      if (decision === "approved" && v.file.review.reopenedEventId)
+        e.acceptedReopen = v.file.review.reopenedEventId;
+      else delete e.acceptedReopen;
       rememberAdvance(decision);
       change();
       renderList();
@@ -1624,7 +1866,7 @@
     return 0;
   }
   function hasDraftRemarks(e) {
-    return !!(e && (e.decision === "changes_requested" || e.comment.trim() || e.markers.length));
+    return !!(e && (e.decision === "changes_requested" || e.comment.trim() || e.attachments?.length || e.markers.length));
   }
   function bulkBlocker(m) {
     const v = m.currentVersion, e = data.draft.entries.find((e) => e.materialId === m.id);
@@ -1736,12 +1978,37 @@
         e.comment = "";
     };
     const dialog = modal("Нужны правки", (d) => {
+      d.classList.add("ac-composer-dialog");
+      const fields = el("div", undefined, "ac-composer-fields");
+      const footer = el("div", undefined, "ac-composer-footer");
+      d.append(fields, footer);
       let addMarker;
-      const note = input("Текст замечания", "textarea",
+      const movingGeneral = point && index === undefined && !marker;
+      const fileState = { attachments: [...((location && !movingGeneral ? marker : e)?.attachments || [])] };
+      guardPendingDialog(d, fileState);
+      const note = input("Что нужно изменить?", "textarea",
         marker?.body ?? (index === -1 ? "" : generalDraftText(e)));
       note.field.maxLength = 4000;
       note.field.placeholder = "Что нужно изменить?";
+      const restore = button("Вернуть текст", () => {
+        note.field.value = marker.body;
+        write();
+        note.field.focus();
+      });
+      restore.hidden = true;
+      const canLeave = () => {
+        if (restore.hidden) return true;
+        note.field.focus();
+        return false;
+      };
+      d.addEventListener("cancel", event => {
+        if (!canLeave()) event.preventDefault();
+      });
+      d.querySelector(".ac-dialog-top button").addEventListener("click", event => {
+        if (!canLeave()) event.stopImmediatePropagation();
+      }, true);
       const allNotes = button("", () => {
+        if (!canLeave()) return;
         listRequested = true;
         d.close();
       }, "ac-all-notes-link");
@@ -1749,13 +2016,38 @@
         allNotes.textContent = `Все замечания · ${feedbackFor(material, original).count}`;
       };
       updateCount();
-      d.append(el("p", displayTitle(material), "ac-subtitle"), allNotes);
-      if (location) d.append(el("strong", `Отметка ${firstNumber + slot} · стр. ${location.page}`));
-      else if (e.markers.length) d.append(el("strong", "Общее замечание к материалу"));
-      d.append(note.wrap);
+      const heading = el("div", undefined, "ac-composer-heading");
+      const meta = el("div", undefined, "ac-composer-meta");
+      meta.append(el("span", `Версия ${original.versionNumber}`), el("span", "Черновик", "ac-composer-badge"), allNotes);
+      heading.append(el("h3", displayTitle(material), "ac-subtitle"), meta);
+      const subject = el("div", undefined, "ac-composer-tools ac-composer-subject");
+      subject.append(el("strong", location ? `Отметка ${firstNumber + slot} · стр. ${location.page}` : "Общее замечание"));
+      fields.append(heading, subject, note.wrap);
+      const picker = attachmentPicker(original.id, fileState, () => {
+        if (!active || current() !== material || version()?.id !== original.id || entry() !== e) return;
+        const target = location ? marker : e;
+        if (target) {
+          target.attachments = [...fileState.attachments];
+          if (location && !fileState.attachments.length && !note.field.value.trim()) return write();
+          change();
+          updateCount();
+          renderList();
+        }
+      }, () => !location || !!marker && !!note.field.value.trim());
+      fields.append(picker.box);
 
       const write = () => {
         const body = note.field.value;
+        // A pin cannot be saved without text. Keep its last valid draft until the
+        // user restores/replaces the text or removes the remaining attachments.
+        const missing = !!(location && marker && !body.trim() && (fileState.attachments.length || fileState.pending));
+        restore.hidden = !missing;
+        note.field.setAttribute("aria-invalid", String(missing));
+        if (missing) {
+          picker.render();
+          updateFooter();
+          return;
+        }
         if (location) clearMirroredComment();
         if (!location) {
           e.comment = body;
@@ -1764,39 +2056,56 @@
         } else if (body.trim()) {
           if (!marker) {
             marker = { x: location.x, y: location.y, page: location.page, body };
+            if (fileState.attachments.length) marker.attachments = [...fileState.attachments];
             e.markers.splice(slot, 0, marker);
           } else Object.assign(marker, { x: location.x, y: location.y, page: location.page, body });
-        } else if (marker) {
+        } else if (marker && !fileState.attachments.length && !fileState.pending) {
           e.markers.splice(slot, 1);
           marker = undefined;
         }
         if (e.decision === "approved" || (!e.comment.trim() && !e.markers.length)) {
-          e.decision = null;
-          delete e.afterCorrection;
+          clearDecision(e);
         }
         if (addMarker) showMarkerLimit(addMarker, e.markers.length);
+        picker.render();
         updateCount();
         change();
         refreshMarkers();
         renderList();
       };
+      fileState.refresh = () => {
+        if (!restore.hidden && !fileState.pending && !fileState.attachments.length) write();
+        else picker.render();
+      };
       if (point && note.field.value.trim()) {
         // Attaching the first typed remark moves its text onto the drawing.
-        if (index === undefined && !marker) {
+        if (movingGeneral) {
           e.comment = "";
+          delete e.attachments;
           delete e.separateComment;
         }
         write();
       }
       note.field.oninput = write;
       const selectPoint = (nextIndex) => {
+        if (!canLeave()) return;
+        picker.ready();
+        if (!note.field.value.trim() && fileState.attachments.length)
+          throw Error("Напишите текст замечания к прикреплённым файлам.");
         d.close();
         pickPin(nextIndex);
       };
-      if (window.ITDViewer.supported(version().file)) {
-        if (location) d.append(button(`Переместить отметку · стр. ${location.page}`, () => {
-          if (!marker) throw Error("Сначала напишите текст отметки.");
-          selectPoint(slot);
+      const supported = window.ITDViewer.supported(original.file);
+      if (supported) {
+        const markTools = el("div", undefined, "ac-composer-tools");
+        fields.append(markTools);
+        if (location) subject.append(button(`Показать на листе ${location.page}`, async () => {
+          if (!canLeave()) return;
+          picker.ready();
+          d.close();
+          panel("viewer");
+          if (marker) await viewer?.focusMarker({ ...marker, index: slot });
+          else viewer?.go(location.page);
         }));
         if (location || e.markers.length) {
           addMarker = button("Добавить ещё одну отметку", () => {
@@ -1804,34 +2113,66 @@
             selectPoint(-1);
           });
           showMarkerLimit(addMarker, e.markers.length);
-          d.append(addMarker);
+          markTools.append(addMarker);
         }
-        else d.append(button("Поставить отметку на документе", () => selectPoint()));
+        else markTools.append(button("Поставить отметку на документе", () => selectPoint()));
       }
       if (location) {
         const list = disclosure("Действия с отметкой", "ac-composer-marks");
         const openGeneral = () => { d.close(); compose(); };
-        list.append(button("Общее замечание к материалу", openGeneral));
+        if (supported) list.append(button(`Переместить отметку · стр. ${location.page}`, () => {
+          if (!marker) throw Error("Сначала напишите текст отметки.");
+          selectPoint(slot);
+        }));
+        list.append(button("Общее замечание к материалу", () => {
+          if (canLeave()) openGeneral();
+        }));
         list.append(button("Убрать отметку", () => {
           if (marker) {
             clearMirroredComment();
             e.markers.splice(slot, 1);
-            if (!e.markers.length && !e.comment.trim()) e.decision = null;
+            if (!e.markers.length && !e.comment.trim()) clearDecision(e);
             change();
             refreshMarkers();
             renderList();
           }
           openGeneral();
         }));
-        d.append(list);
+        fields.append(list);
       }
-      d.append(button("Подготовить и далее", async () => {
+      const composerStatus = el("p", "", "ac-composer-status");
+      composerStatus.setAttribute("role", "status");
+      const message = el("p", "", "ac-dialog-error");
+      message.setAttribute("role", "alert");
+      const retry = button("Повторить сохранение", async () => {
+        if (saveError?.status === 409) {
+          d.close();
+          recoverDraft();
+        } else if (advanceAfterSave?.mid === material.id) await complete();
+        else await flush().catch(() => {});
+      }, "ac-composer-retry");
+      retry.hidden = true;
+      footer.append(composerStatus, restore, retry, el("small", "Дизайнер увидит замечание после отправки пакета."), message);
+      async function complete() {
+        if (busy || fileState.sending) return;
+        picker.ready();
+        message.textContent = "";
         if (location && !note.field.value.trim()) throw Error("Напишите текст отметки.");
+        if (e.attachments?.length && !generalDraftText(e)) throw Error("Напишите общее замечание к прикреплённым файлам.");
         if (!e.comment.trim() && !e.markers.length) throw Error("Напишите замечание.");
-        d.close();
-        await decide("changes_requested");
-      }, "primary"));
+        fileState.sending = fields.inert = true;
+        try {
+          await decide("changes_requested");
+          if (!saveError && (mid !== material.id || e.decision === "changes_requested")) d.close();
+        } catch (error) {
+          if (!saveError) throw error;
+        } finally {
+          fileState.sending = fields.inert = false;
+        }
+      }
+      footer.append(button("Готово и далее", complete, "primary"));
     });
+    updateFooter();
     dialog.addEventListener("close", () => {
       if (current() !== material || vid !== original.id) return;
       renderRail();
@@ -1858,7 +2199,7 @@
     // A pin locates a point only on the original drawing. Pages in a replacement
     // can have a different order, so start with its first unregistered page.
     const page = firstUnseenPage(fixedVersion, fixedVersion.pageCount || 1) || 1;
-    const target = matchMedia("(max-width: 767px)").matches ? "viewer" : "notes";
+    const target = compactLayout.matches ? "viewer" : "notes";
     if (vid !== fixedVersion.id || comparison || viewer?.displayError) {
       await showMaterial(m.id, fixedVersion.id, { versionId: fixedVersion.id, position: { page }, panel: target });
     } else {
@@ -1895,8 +2236,8 @@
         : "Скачайте исправленный оригинал и сообщите, когда проверите его.";
     }
     if (status.textContent !== message) status.textContent = message;
-    box.querySelector(".ac-confirm-note").disabled = !complete;
-    box.querySelector(".ac-retry-note-view").hidden = !failed;
+    box.querySelector(".ac-confirm-note").disabled = !complete || viewingOnlyArchive();
+    box.querySelector(".ac-retry-note-view").hidden = !failed || viewingOnlyArchive();
     const original = box.querySelector(".ac-check-original");
     if (original) original.hidden = complete;
   }
@@ -1904,11 +2245,17 @@
     if (v.id !== vid || admin()) return;
     rail?.querySelectorAll(".ac-correction-check").forEach(box => updateCorrectionCheck(box, v));
   }
-  function noteAction(n, type, label) {
+  function viewingOnlyArchive() {
+    if (!comparison) return false;
+    const pair = viewHost.querySelector(".ac-compare");
+    return pair?.dataset.onlyArchive === "true" || (compactLayout.matches && pair?.dataset.side === "before");
+  }
+  function noteAction(n, type, label, comparisonDecision = false) {
     const m = current(), v = version();
     if (busy || !m || !v || v.id !== m.currentVersion.id) return;
-    const confirm = type === "confirmed";
-    if (confirm && (admin() || n.status !== "fixed" || n.correctionVersionId !== v.id ||
+    const confirm = type === "confirmed", reopen = type === "reopened";
+    if (comparisonDecision && (viewingOnlyArchive() || n.status !== "fixed" || n.correctionVersionId !== v.id)) return;
+    if (confirm && (admin() || viewingOnlyArchive() || n.status !== "fixed" || n.correctionVersionId !== v.id ||
         !v.pageCount || firstUnseenPage(v, v.pageCount))) return;
     const pid = project.id, stageId = scope, materialId = m.id, versionId = v.id,
       noteId = n.id, expectedRevision = n.revision;
@@ -1919,11 +2266,29 @@
         el("p", `Ответ студии: ${n.correctionExplanation}`),
         el("p", "Вы подтверждаете исправление этого замечания. Решение по материалу принимается отдельно."),
       );
+      if (reopen) {
+        dialog.classList.add("ac-reopen-dialog");
+        dialog.append(
+          el("p", `Замечание №${n.number} · ${displayTitle(m)} · версия ${v.versionNumber}`),
+          el("p", n.body, "ac-note-body"),
+          el("p", "Опишите, что ещё нужно исправить. Дизайнер увидит причину. В работу вернётся только это замечание"),
+        );
+      }
       const text = input("Пояснение", "textarea");
+      if (reopen) text.field.required = true;
       if (confirm) text.field.placeholder = "Необязательно";
+      const fileState = { attachments: [] };
+      const picker = !confirm && !admin() && attachmentPicker(versionId, fileState, () => {}, undefined, true);
+      guardPendingDialog(dialog, fileState);
       const errorMessage = el("p", "", "ac-dialog-error");
       errorMessage.setAttribute("role", "alert");
       errorMessage.hidden = true;
+      text.field.addEventListener("input", () => {
+        if (text.field.value.trim() && text.field.hasAttribute("aria-invalid")) {
+          text.field.removeAttribute("aria-invalid");
+          errorMessage.hidden = true;
+        }
+      });
       const reload = button("Открыть актуальное исправление", async () => {
         if (!active || project?.id !== pid || scope !== stageId) {
           dialog.close();
@@ -1935,13 +2300,15 @@
         rail?.querySelector(`#ac-note-${noteId}`)?.scrollIntoView({ block: "nearest" });
       });
       reload.hidden = true;
-      const save = button("Сохранить в истории", async () => {
+      const save = button(reopen ? "Вернуть замечание на доработку" : "Сохранить в истории", async () => {
         if (save.disabled) return;
+        if (picker) picker.ready();
         save.disabled = true;
+        dialog.inert = fileState.sending = true;
         errorMessage.hidden = true;
         try {
           const currentNote = current()?.notes.find(item => item.id === noteId);
-          if (!active || project?.id !== pid || mid !== materialId || vid !== versionId ||
+          if (!active || project?.id !== pid || mid !== materialId || vid !== versionId || ((confirm || comparisonDecision) && viewingOnlyArchive()) ||
               current()?.currentVersion.id !== versionId || currentNote?.revision !== expectedRevision) {
             errorMessage.textContent = "Версия или замечание изменились. Откройте актуальное исправление.";
             errorMessage.hidden = false;
@@ -1949,31 +2316,55 @@
             return;
           }
           const body = text.field.value.trim() || (confirm ? "Клиент подтвердил исправление." : "");
+          if (!body) {
+            text.field.setAttribute("aria-invalid", "true");
+            errorMessage.textContent = "Напишите пояснение.";
+            errorMessage.hidden = false;
+            return;
+          }
           await hooks.api(`/api/approval-center/notes/${noteId}/events`, "POST",
-            { type, body, expectedRevision, versionId });
+            { type, body, expectedRevision, versionId, attachments: attachmentRefs(fileState.attachments) });
           if (active && project?.id === pid && scope === stageId && mid === materialId) {
             await flush();
-            await loadScope(stageId, { mid: materialId, vid: versionId, panel: "notes" });
+            const refreshed = await loadScope(stageId, { mid: materialId, vid: versionId, panel: "notes" });
+            if (type !== "reply" && active && project?.id === pid) {
+              try { await hooks.refresh({ versionProjectId: pid }); }
+              catch {
+                if (active && project?.id === pid) say("Изменения записаны. Обновите страницу для проверки статуса проекта.");
+                dialog.close();
+                return;
+              }
+            }
             if (confirm && mid === materialId && vid === versionId &&
                 current()?.notes.some(item => item.id === noteId && item.status === "confirmed")) {
               const remaining = current().notes.filter(item => item.status === "fixed" && item.correctionVersionId === versionId).length;
               if (remaining) say(`Исправление подтверждено. Осталось проверить замечаний: ${remaining}.`);
+              else if (current().currentVersion.file.review.reopenedNoteId)
+                say("Исправление подтверждено. Другое замечание на доработке.");
               else if (canDecide("approved")) {
-                if (matchMedia("(max-width: 767px)").matches) panel("viewer");
+                if (compactLayout.matches) panel("viewer");
                 say("Исправление подтверждено. Нажмите «Согласовать и далее», чтобы подготовить решение по материалу.");
               } else say("Исправление подтверждено.");
             }
+            if (reopen && refreshed && mid === materialId && current()?.currentVersion.id === versionId &&
+                current().notes.some(item => item.id === noteId && item.status === "reopened"))
+              say(`Замечание №${n.number} возвращено на доработку`);
           }
           dialog.close();
         } catch (error) {
-          errorMessage.textContent = error.message;
+          errorMessage.textContent = reopen && (!error.status || error.status >= 500)
+            ? `${error.message} Повторите отправку. Текст и файлы сохранены в этом окне.`
+            : error.message;
           errorMessage.hidden = false;
           reload.hidden = error.status !== 409;
         } finally {
+          dialog.inert = fileState.sending = false;
           save.disabled = !reload.hidden;
         }
-      });
-      dialog.append(text.wrap, save, errorMessage, reload);
+      }, reopen ? "primary" : "");
+      dialog.append(text.wrap);
+      if (picker) dialog.append(picker.box);
+      dialog.append(save, errorMessage, reload);
     });
   }
   function noteCard(n) {
@@ -1988,6 +2379,7 @@
     heading.append(el("strong", `Замечание клиента №${n.number}`), state);
     card.append(heading, el("p", n.body, "ac-note-body"),
       el("small", `${n.authorName} · ${date(n.createdAt)}`));
+    showAttachments(card, n.attachments);
     if (corrected) {
       card.append(el("small", `Исходная отметка: лист ${n.page} · версия ${n.versionNumber}`),
         button(admin() ? `Открыть исправленную версию ${corrected.versionNumber}` : `Проверить исправление · версия ${corrected.versionNumber}`, () => checkCorrection(m, corrected), "ac-check-fix"),
@@ -2006,17 +2398,20 @@
       const author = lastReply.actorRole === "admin" ? "Ответ студии" : "Ответ клиента";
       reply.append(el("strong", lastReply.versionNumber ? `${author} · версия ${lastReply.versionNumber}` : author),
         el("p", lastReply.body));
+      showAttachments(reply, lastReply.attachments);
       card.append(reply);
     }
     const history = el("details");
     history.append(el("summary", "История замечания"));
-    for (const e of n.history)
+    for (const e of n.history) {
       history.append(
         el(
           "p",
-          `${date(e.createdAt)} · ${e.actorName} · ${window.ITDReview.eventName("annotation_" + e.type)}\n${e.body}`,
+          `${date(e.createdAt)} · ${e.actorName} · ${window.ITDReview.eventName("annotation_" + e.type)}${e.versionNumber ? " · " + historyVersion(m, e) : ""}\n${e.body}`,
         ),
       );
+      showAttachments(history, e.attachments);
+    }
     if (archived) {
       card.append(history);
       return card;
@@ -2115,6 +2510,7 @@
                 return focusNote(m, n, `ac-note-${n.id}`);
               }),
             );
+            showAttachments(card, n.attachments);
             rows.append(card);
           }
         }
@@ -2186,9 +2582,9 @@
   }
   function appendViewFeedback() {
     const v = version();
-    if (!v || admin() || !viewer) return;
+    if (!v || admin() || !viewer || viewingOnlyArchive()) return;
     const failed = viewer.failedPages;
-    const missing = incompleteVersion === v.id && missingPage(v);
+    const missing = !comparison && canDecide("approved") && missingPage(v);
     if (!failed.length && confirmationError !== v.id && !missing) return;
     const box = el("div", undefined, "ac-view-feedback");
     box.setAttribute("role", "status");
@@ -2202,7 +2598,7 @@
     } else {
       const count = v.pageCount || viewer.pageCount;
       box.append(
-        el("strong", `Чтобы согласовать материал, просмотрите все страницы. Просмотрено ${v.viewedPages} из ${count}. Осталось ${count - v.viewedPages}`),
+        el("strong", `Версия ${v.versionNumber}. Просмотрено ${v.viewedPages} из ${count}. Осталось ${count - v.viewedPages}. Откройте лист ${missing}.`),
         button("Открыть непросмотренную страницу", () => viewer.go(missing)),
       );
     }
@@ -2231,6 +2627,18 @@
         : state.dataset.state === "saving" ? "Сохраняем" : "Сохранено";
     }
     state.append(saveStatus);
+    const composerStatus = document.querySelector(".ac-composer-dialog[open] .ac-composer-status");
+    if (composerStatus) {
+      const missing = !!composerStatus.closest("dialog").querySelector('textarea[aria-invalid="true"]');
+      const message = missing ? "Для файла нужен текст отметки" : saveError ? "Не удалось сохранить" : state.dataset.state === "saving" ? "Сохраняем" : "Черновик сохранён";
+      if (composerStatus.textContent !== message) composerStatus.textContent = message;
+      const retry = composerStatus.parentElement.querySelector(".ac-composer-retry");
+      composerStatus.parentElement.querySelector(".primary").disabled = missing;
+      retry.hidden = missing || !saveError;
+      retry.disabled = !!busy;
+      retry.textContent = saveError?.status === 409 ? "Разобрать конфликт" : "Повторить сохранение";
+      composerStatus.dataset.state = missing ? "error" : state.dataset.state;
+    }
     if (!admin())
       state.append(
         el(
@@ -2270,11 +2678,10 @@
       cancelPin();
       compose(index === -1 ? undefined : index);
     }));
-    else if (comparison)
-      actions.append(
-        button("К просмотру материала", () => showMaterial(mid, vid)),
-        button("Замечания и история", () => panel("notes")),
-      );
+    else if (comparison) {
+      actions.classList.add("ac-compare-actions");
+      actions.append(button("Замечания и история", () => panel("notes"), "ac-compare-notes"));
+    }
     else if (canDecide("approved") || continueWithoutDecision) {
       actions.classList.add("ac-decisions");
       if (!continueWithoutDecision) {
@@ -2289,7 +2696,7 @@
       }
       let primary;
       if (hasNewRemarks) {
-        primary = button("Сохранить правки и далее", () => decide("changes_requested"), "primary ac-approve ac-revise-next");
+        primary = button("Готово и далее", () => decide("changes_requested"), "primary ac-approve ac-revise-next");
       } else if (continueWithoutDecision) {
         primary = button("Далее без решения", () => withSaveLock(() => {
           rememberAdvance(null);
@@ -2315,31 +2722,89 @@
           ? "Открыть замечания" : "Работа с материалом"),
       );
     }
+    if (comparison && !admin()) {
+      const selectedNote = viewHost.querySelector(".ac-compare-context")?.dataset.note;
+      const n = m.notes.find(note => note.id === Number(selectedNote));
+      if (n?.status === "fixed" && n.correctionVersionId === v.id && vid === m.currentVersion.id) {
+        if (viewingOnlyArchive()) actions.append(button(`Открыть актуальную v${v.versionNumber}`,
+          () => viewHost.querySelector(compactLayout.matches ? '.ac-compare-tab[data-side="after"]' : ".ac-compare-mode").click()));
+        else {
+          const missing = firstUnseenPage(v, v.pageCount || viewer?.pageCount || 1);
+          const caption = el("div", undefined, "ac-correction-caption");
+          caption.append(el("small", `Подтверждается исправление замечания в версии ${v.versionNumber}. Согласование материала выполняется отдельно.`));
+          if (missing) caption.append(button(`Открыть лист ${missing} · v${v.versionNumber}`, () => viewer.go(missing)));
+          actions.prepend(caption);
+          const confirm = button(`Подтвердить исправление в v${v.versionNumber}`,
+            () => noteAction(n, "confirmed", "Подтвердить исправление", true), "primary ac-compare-confirm");
+          confirm.disabled = !v.pageCount || !!missing || !!viewer?.displayError;
+          actions.append(button("Правка не выполнена", () => noteAction(n, "reopened", "Правка не выполнена", true),
+            "ac-compare-reopen"), confirm);
+        }
+      }
+    }
     footer.append(actions);
   }
   async function submit() {
     if (busy || !active) return;
     const generation = epoch, seq = openSeq;
-    await flush();
+    if (!operation) await flush();
     if (busy || !active || generation !== epoch || seq !== openSeq) return;
     const entries = data.draft.entries.filter((e) => e.decision);
+    const submitted = data, client = hooks.getUser(), projectId = project.id, stage = scope;
+    const submitUrl = route(stage) + "/submit";
+    const sameScope = () => active && hooks.getUser() === client && project?.id === projectId && scope === stage;
     const a = entries.filter((e) => e.decision === "approved").length,
       c = entries.length - a;
     modal("К отправке", (d) => {
+      d.classList.add("ac-package-dialog");
+      d.querySelector("h2").textContent = "Проверьте решения";
+      d.addEventListener("close", () => window.ITDApprovalThumbnails.clear(d), { once:true });
       let needsReview = false;
+      d.addEventListener("cancel", (event) => { if (d.inert) event.preventDefault(); });
+      const context = el("div", undefined, "ac-package-context");
+      context.append(el("span", "Черновик", "ac-draft-label"),
+        el("strong", project.title + " · " + (project.stages.find(s => s.id === stage)?.title || "Без этапа")));
+      d.append(context);
+      const groups = el("div", undefined, "ac-package-groups");
+      const facts = el("aside", undefined, "ac-package-facts");
+      const attachmentCount = entries.reduce((sum, item) => sum + (item.attachments?.length || 0) +
+        item.markers.reduce((count, mark) => count + (mark.attachments?.length || 0), 0), 0);
+      const pendingCount = data.materials.filter(needsDecision).length;
+      const stats = el("div", undefined, "ac-package-stats");
+      for (const [label, count] of [["К согласованию", a], ["На доработку", c]]) {
+        const stat = el("span", label + " · ");
+        stat.append(el("strong", String(count)));
+        if (stats.childElementCount) stats.append(" ");
+        stats.append(stat);
+      }
+      facts.append(el("h3", "Состав пакета"), el("p", "Получатель · Студия ITD"),
+        stats,
+        el("p", `Материалов · ${entries.length}   Вложений · ${attachmentCount}`),
+        el("p", `Остаются без решения · ${pendingCount}`), el("small", "Приёмка этапа выполняется отдельно."));
+      const lists = new Map();
       if (!entries.length) {
-        d.append(el("p", "Подготовленных решений пока нет."));
+        groups.append(el("p", "Подготовленных решений пока нет."));
+        d.append(groups, facts);
         return;
       }
-      d.append(el("p", `Подготовлено: ${a} согласований · ${c} на доработку`));
-      const list = el("div", undefined, "ac-package-list");
-      d.append(list);
+      for (const [decision, label, count] of [["changes_requested", "Нужны правки", c], ["approved", "К согласованию", a]]) {
+        if (!count) continue;
+        const group = disclosure(`${label} · ${count}`, "ac-package-section");
+        group.dataset.decision = decision;
+        group.open = decision === "changes_requested" || !compactLayout.matches || !c;
+        const list = el("div", undefined, "ac-package-list");
+        group.append(list);
+        groups.append(group);
+        lists.set(decision, list);
+      }
+      d.append(groups, facts);
       for (const e of entries) {
         const m = data.materials.find((x) => x.id === e.materialId);
         const firstNumber = firstDraftMarkerNumber(m, e.versionId);
         const row = el("article"),
           copy = el("div");
         const v = m?.versions.find((v) => v.id === e.versionId);
+        if (v) row.append(window.ITDApprovalThumbnails.mount(v.file));
         copy.append(
           el(
             "strong",
@@ -2354,14 +2819,19 @@
         );
         if (data.conflicts.includes(e.materialId))
           copy.append(
-            el("p", "Версия изменилась. Проверьте материал.", "ac-warning"),
+            el("p", m?.currentVersion.id === e.versionId
+              ? "Проверьте замечания и решение по этой версии."
+              : "Версия изменилась. Проверьте материал.", "ac-warning"),
           );
         const general = generalDraftText(e);
         if (general) copy.append(el("p", general));
-        for (const [i, n] of e.markers.entries())
+        showAttachments(copy, e.attachments);
+        for (const [i, n] of e.markers.entries()) {
           copy.append(
             el("small", `Отметка ${firstNumber + i} · стр. ${n.page} · ${n.body}`),
           );
+          showAttachments(copy, n.attachments);
+        }
         row.append(
           copy,
           button("Изменить", async () => {
@@ -2376,48 +2846,76 @@
             await submit();
           }),
         );
-        list.append(row);
+        lists.get(e.decision).append(row);
       }
       const send = button(
-        "Подтверждаю отправку",
+        `Отправить ${entries.length} ${decisionForms[plurals.select(entries.length)]}`,
         async () => {
+          if (submittingDraft || needsReview) return;
+          if (!sameScope() || data !== submitted) throw Error("Список изменился. Откройте сводку заново.");
+          submittingDraft = submitted;
           send.disabled = true;
+          d.inert = true;
           try {
-            await flush();
-            if (
-              !operation ||
-              operation.expectedRevision !== data.draft.revision
-            )
+            if (!operation || operation.expectedRevision !== data.draft.revision) {
+              await flush();
+              if (!sameScope() || data !== submitted) throw Error("Список изменился. Откройте сводку заново.");
               operation = {
                 operationId: newOperationId(),
                 expectedRevision: data.draft.revision,
                 confirm: true,
                 decisionsOnly: true,
               };
+            }
             const result = await hooks.api(
-              route() + "/submit",
+              submitUrl,
               "POST",
               operation,
             );
-            operation = null;
             d.close();
-            await hooks.refresh();
-            say(
-              `Пакет принят. Ведомость №${result.packageId}, раунд ${result.roundNumber}.`,
-            );
+            if (!sameScope()) return;
+            // The server advanced the draft revision on submission. Read its receipt state
+            // directly before allowing the viewer to save any more position changes.
+            const target = captureView() || { mid };
+            const receipt = `Пакет принят. Ведомость №${result.packageId}, раунд ${result.roundNumber}.`;
+            const readDecisions = async () => {
+              if (!sameScope()) return;
+              let updated = false;
+              try { updated = await loadScope(stage, target); } catch { /* The receipt is already confirmed. */ }
+              if (!sameScope()) return;
+              if (updated) { say(receipt); return true; }
+              root.querySelector(".ac-work").hidden = true;
+              packageButton.disabled = true;
+              say(receipt + " Не удалось обновить список. ");
+              notice.append(button("Обновить решения", readDecisions));
+              return false;
+            };
+            const updated = await readDecisions();
+            if (hooks.getUser() !== client) return;
+            try { await hooks.refresh({ versionProjectId: projectId }); }
+            catch { if (updated && sameScope()) say(receipt + " Обновите страницу, чтобы перечитать данные проекта."); }
           } catch (error) {
+            if (!sameScope()) return;
+            if (operation && (!error.status || error.status >= 500))
+              throw Error("Подтверждение не получено. Повторите отправку, чтобы узнать результат этого пакета.");
+            if (error.status) operation = null;
             if (error.status === 409 && !saveError) {
               needsReview = true;
               throw Error(error.message + " Нажмите «Изменить», чтобы открыть актуальные замечания.");
             }
             throw error;
           } finally {
+            if (submittingDraft === submitted) submittingDraft = null;
+            d.inert = false;
             send.disabled = needsReview;
           }
         },
         "primary",
       );
-      d.append(send);
+      const actions = el("footer", undefined, "ac-package-actions");
+      send.classList.add("ac-package-send");
+      actions.append(button("Продолжить просмотр", () => d.close()), send);
+      d.append(actions);
     });
   }
   function showStage() {
@@ -2472,15 +2970,46 @@
     const p = await hooks.api(`/api/approval-center/packages/${id}`);
     if (!active || generation !== epoch) return;
     modal(`Ведомость №${id} · раунд ${p.roundNumber}`, (d) => {
-      d.append(
+      let content = d;
+      if (admin()) {
+        d.classList.add("ac-received-dialog");
+        d.querySelector("h2").textContent = "Получен пакет · " + p.actorName;
+        content = el("div", undefined, "ac-received-body");
+        d.append(content);
+      }
+      content.append(
         el(
           "p",
-          `${p.projectTitle} / ${p.stageTitle} · ${p.actorName} · ${date(p.createdAt)}`,
+          [p.projectTitle, p.stageTitle, !admin() && p.actorName, date(p.createdAt)].filter(Boolean).join(" · "),
         ),
       );
       const download = el("a", "Скачать ведомость в PDF");
       download.href = `/api/approval-center/packages/${id}/pdf`;
-      d.append(download);
+      download.download = `Ведомость-${id}.pdf`;
+      const notice = el("p", "", "ac-dialog-error");
+      notice.setAttribute("role", "status");
+      download.onclick = async event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        try {
+          const response = await fetch(download.href, { cache: "no-store" });
+          if (!response.ok) throw Error();
+          const url = URL.createObjectURL(await response.blob());
+          const link = el("a");
+          link.href = url;
+          link.download = download.download;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+          notice.textContent = "";
+        } catch {
+          notice.textContent = "Не удалось получить PDF. Нажмите «Скачать ведомость в PDF» ещё раз. Решения сохранены.";
+        }
+      };
+      content.append(download, notice);
+      if (admin()) {
+        receivedPackage(d, content, p);
+        return;
+      }
       for (const m of p.materials) {
         const row = el("article", undefined, "ac-note");
         row.append(
@@ -2493,7 +3022,8 @@
             `${labels[m.decision] || "Без решения в этом пакете"} · ${m.comment}`,
           ),
         );
-        for (const [i, n] of m.markers.entries())
+        showAttachments(row, m.attachments);
+        for (const [i, n] of m.markers.entries()) {
           row.append(
             button(
               `Маркер ${n.number || i + 1} · стр. ${n.page}: ${n.body}`,
@@ -2503,6 +3033,8 @@
               },
             ),
           );
+          showAttachments(row, n.attachments);
+        }
         d.append(row);
       }
       d.append(
@@ -2510,13 +3042,124 @@
       );
     });
   }
-  async function compare() {
+  function receivedPackage(dialog, content, packet) {
+    const decisions = packet.materials.filter(item => item.decision);
+    const returns = decisions.filter(item => item.decision === "changes_requested");
+    const tabs = el("div", undefined, "ac-received-tabs");
+    const selector = el("div");
+    const layout = el("div", undefined, "ac-received-layout");
+    const doc = el("section", undefined, "ac-received-document");
+    const notes = el("section", undefined, "ac-received-notes");
+    const viewSwitch = el("div", undefined, "ac-received-view-switch");
+    const display = pane => {
+      layout.dataset.pane = pane;
+      for (const control of viewSwitch.children) control.setAttribute("aria-pressed", String(control.dataset.pane === pane));
+    };
+    for (const [pane, label] of [["notes", "Замечание"], ["document", "Чертёж"]]) {
+      const control = button(label, () => display(pane));
+      control.dataset.pane = pane;
+      viewSwitch.append(control);
+    }
+    layout.append(doc, notes);
+    content.append(el("p", `Решений получено · ${decisions.length} из ${packet.materials.length}`), tabs, selector, viewSwitch, layout);
+    const footer = el("div", undefined, "ac-received-footer");
+    dialog.append(footer);
+    let preview, upload;
+    function placeUpload() {
+      if (!upload) return;
+      if (compactLayout.matches) footer.append(upload);
+      else notes.querySelector("h3").after(upload);
+    }
+    compactLayout.addEventListener("change", placeUpload);
+    dialog.addEventListener("close", () => {
+      compactLayout.removeEventListener("change", placeUpload);
+      preview?.dispose();
+    }, {once:true});
+    function show(item) {
+      preview?.dispose();
+      preview = null;
+      upload = null;
+      footer.replaceChildren();
+      doc.replaceChildren();
+      notes.replaceChildren();
+      const material = data.materials.find(m => m.id === item.materialId);
+      const source = material?.versions.find(v => v.id === item.versionId);
+      doc.append(el("h3", item.title), el("p", `Версия ${item.versionNumber} · ${labels[item.decision]}`));
+      if (source) {
+        const host = el("div", undefined, "ac-media-host");
+        doc.append(host);
+        preview = window.ITDApprovalViewer.mount(host, source, {
+          markers: item.markers || [],
+          position: { page: item.markers?.[0]?.page || 1 },
+          onMarker: mark => {
+            const card = notes.querySelectorAll(".ac-note")[mark.index];
+            if (!card) return;
+            display("notes");
+            card.focus({ preventScroll: true });
+            card.scrollIntoView({ block: "nearest" });
+          },
+          onRetry: () => show(item),
+        });
+      } else doc.append(el("p", "Исходный файл недоступен в этом этапе."));
+      notes.append(el("h3", item.decision === "changes_requested" ? "Замечания клиента" : "Решение клиента"));
+      if (item.decision === "changes_requested" && material?.currentVersion.id === item.versionId) {
+        upload = button(`Загрузить исправление · v${item.versionNumber + 1}`, async () => {
+          dialog.close();
+          if (await showMaterial(material.id, source.id) && current() === material && vid === material.currentVersion.id) uploadVersion();
+        }, "primary ac-received-upload");
+        placeUpload();
+      }
+      if (item.comment) {
+        notes.append(el("strong", "Общее замечание"), el("p", item.comment, "ac-note-body"));
+        showAttachments(notes, item.attachments);
+      }
+      for (const [index, mark] of item.markers.entries()) {
+        const card = el("article", undefined, "ac-note");
+        card.tabIndex = -1;
+        card.append(el("strong", `Метка ${mark.number || index + 1} · Лист ${mark.page} · v${item.versionNumber}`),
+          el("p", mark.body, "ac-note-body"));
+        showAttachments(card, mark.attachments);
+        if (preview) card.append(button("Показать на листе", () => { display("document"); return preview.focusMarker(mark); }));
+        notes.append(card);
+      }
+      if (item.decision === "approved") notes.append(el("p", "Клиент согласовал эту версию."));
+      if (source) notes.append(button("Открыть замечания и историю", async () => {
+        dialog.close();
+        await showMaterial(material.id, source.id, {panel:"notes"});
+      }));
+      display(item.decision === "changes_requested" ? "notes" : "document");
+    }
+    function setGroup(key) {
+      const items = decisions.filter(item => item.decision === key);
+      for (const tab of tabs.children) tab.setAttribute("aria-pressed", String(tab.dataset.key === key));
+      selector.replaceChildren();
+      if (!items.length) return;
+      selector.append(select("Материал в пакете", items.map(item => [item.materialId, item.title]),
+        items[0].materialId, id => show(items.find(item => item.materialId === +id))));
+      show(items[0]);
+    }
+    for (const [key,label,count] of [["changes_requested","На доработку",returns.length],["approved","Согласовано",decisions.length-returns.length]]) {
+      const tab = button(`${label} · ${count}`, () => setGroup(key));
+      tab.dataset.key = key;
+      tab.disabled = !count;
+      tabs.append(tab);
+    }
+    setGroup(returns.length ? "changes_requested" : "approved");
+  }
+  function resetOverlay(pair) {
+    pair.classList.remove("ac-slider");
+    delete pair.dataset.onlyArchive;
+    pair.lastElementChild.style.clipPath = "";
+  }
+  async function compare(noteId) {
     const m = current(),
       v = version(),
-      previous = m.versions
-        .filter((x) => x.versionNumber < v.versionNumber)
-        .at(-1);
+      fixes = m.notes.filter(n => n.correctionVersionId === v.id);
+    let selected = fixes.find(n => n.id === noteId) || fixes.find(n => n.status === "fixed") || fixes[0];
+    let previous = selected ? m.versions.find(x => x.id === selected.versionId) :
+      m.versions.filter(x => x.versionNumber < v.versionNumber).at(-1);
     if (!previous) throw Error("Выберите версию, у которой есть предыдущая");
+    root.querySelector(".ac-intro h2").textContent = "Проверка исправления";
     stopPreview();
     panel("viewer");
     viewHost.replaceChildren();
@@ -2524,8 +3167,9 @@
       pair = el("div", undefined, "ac-compare"),
       left = el("div", undefined, "ac-compare-side"),
       right = el("div", undefined, "ac-compare-side");
-    left.append(el("h3", `Было · v${previous.versionNumber}`));
-    right.append(el("h3", `Стало · v${v.versionNumber}`));
+    pair.dataset.side = "after";
+    left.append(el("h3", `Было · v${previous.versionNumber}`), el("small", "Архив · Только просмотр"));
+    right.append(el("h3", `Стало · v${v.versionNumber}`), el("small", v.id === m.currentVersion.id ? "Актуальная версия" : "Архив · Только просмотр"));
     const lh = el("div", undefined, "ac-media-host"),
       rh = el("div", undefined, "ac-media-host");
     left.append(lh);
@@ -2534,7 +3178,7 @@
     viewHost.append(tools, pair);
     const warning = el("p");
     viewHost.append(warning);
-    let sync = true,
+    let sync = !selected,
       syncing = false;
     const syncPos = (target, pos) => {
       if (sync && !syncing && target) {
@@ -2543,18 +3187,15 @@
         target.viewport.scrollTo(pos.scrollX, pos.scrollY);
         if (
           previous.file.contentType === "application/pdf" &&
-          v.file.contentType === "application/pdf"
+          v.file.contentType === "application/pdf" && viewer?.pageCount === comparison?.pageCount
         )
           target.go(pos.page);
         syncing = false;
       }
     };
-    comparison = window.ITDApprovalViewer.mount(lh, previous, {
-      markers: m.notes.filter((n) => n.versionId === previous.id),
-      onMarker: (n) => focusNote(m, n, `ac-note-${n.id}`),
-      onPosition: (p) => syncPos(viewer, p),
-    });
     viewer = window.ITDApprovalViewer.mount(rh, v, {
+      comparisonSide: "Стало",
+      onRetry: () => compare(selected?.id),
       markers: m.notes.filter((n) => n.versionId === v.id),
       onPosition: (p) => syncPos(comparison, p),
       showProgress: !admin(),
@@ -2563,106 +3204,236 @@
         updateFooter();
         updateCorrectionChecks(v);
       },
-      onPage: (p) => recordView(v, p),
+      onPage: (p) => {
+        if (viewer !== rightPreview || v.id !== m.currentVersion.id || viewingOnlyArchive()) return false;
+        return recordView(v, p);
+      },
       onMarker: (n) => focusNote(m, n, `ac-note-${n.id}`),
     });
+    const syncControl = el("label", undefined, "ac-sync-control"), syncLabel = el("span"), syncCheck = el("input");
+    syncCheck.type = "checkbox";
+    syncCheck.checked = sync;
+    syncLabel.textContent = "Связать масштаб и прокрутку";
+    syncControl.append(syncCheck, syncLabel);
+    syncCheck.onchange = () => { sync = syncCheck.checked; };
+    const settings = disclosure("", "ac-compare-settings");
+    const trigger = settings.querySelector("summary");
+    trigger.setAttribute("aria-label", "Настройки сравнения");
+    trigger.append(window.ITDUI.icon("settings"));
+    settings.open = !compactLayout.matches;
+    settings.append(syncControl);
     tools.append(
-      button("К материалу", () => showMaterial(mid, vid)),
-      button("Синхронизация вкл/выкл", () => {
-        sync = !sync;
-        warning.textContent = sync
-          ? "Синхронизация включена"
-          : "Просмотры независимы";
-      }),
+      button("К материалу", () => showMaterial(mid, vid)), el("h3", displayTitle(m), "ac-compare-heading"), settings,
       button("Рядом", () => {
-        pair.classList.remove("ac-slider");
-        right.style.clipPath = "";
-      }),
+        resetOverlay(pair);
+        updateCorrectionChecks(v);
+        updateFooter();
+      }, "ac-compare-mode"),
     );
-    const rightPreview = viewer, leftPreview = comparison;
-    await Promise.all([rightPreview.ready, leftPreview.ready]);
-    if (rightPreview !== viewer || leftPreview !== comparison) return;
-    const a = comparison.dimensions,
-      b = viewer.dimensions;
-    if (
-      window.ITDViewer.image(previous.file) &&
-      window.ITDViewer.image(v.file) &&
-      a &&
-      b &&
-      a.width === b.width &&
-      a.height === b.height
-    ) {
-      warning.textContent =
-        "Совмещение по размеру изображения. Проверьте соответствие ракурса самостоятельно.";
-      const slider = input("Разделитель «Было / Стало»", "range", 50);
-      slider.field.min = 0;
-      slider.field.max = 100;
-      slider.field.oninput = () => {
-        pair.classList.add("ac-slider");
-        right.style.clipPath = `inset(0 0 0 ${slider.field.value}%)`;
-      };
-      tools.append(slider.wrap);
-    } else
-      warning.textContent =
-        "Размеры, пропорции или форматы различаются: используйте просмотр рядом. Точное совмещение не гарантировано.";
-    if (viewer.pageCount !== comparison.pageCount) {
-      sync = false;
-      warning.textContent +=
-        " Количество страниц различается; сопоставляйте страницы вручную.";
+    for (const [side, label] of [["before", `Было · v${previous.versionNumber}`], ["after", `Стало · v${v.versionNumber}`]]) {
+      const toggle = button(label, () => {
+        pair.dataset.side = side;
+        resetOverlay(pair);
+        for (const tab of tools.querySelectorAll(".ac-compare-tab")) tab.setAttribute("aria-pressed", String(tab.dataset.side === side));
+        updateCorrectionChecks(v);
+        updateFooter();
+      }, "ac-compare-tab");
+      toggle.dataset.side = side;
+      toggle.setAttribute("aria-pressed", String(side === "after"));
+      tools.append(toggle);
     }
-    renderRail();
-    updateFooter();
+    const rightPreview = viewer;
+    let mountedVersion, sliderControl;
+    async function showSource(note, retry = false) {
+      if (viewer !== rightPreview) return;
+      selected = note;
+      if (note) {
+        previous = m.versions.find(x => x.id === note.versionId);
+        sync = syncCheck.checked = false;
+      }
+      if (retry || mountedVersion !== previous.id) {
+        mountedVersion = previous.id;
+        comparison?.dispose();
+        const title = `Было · v${previous.versionNumber}`;
+        left.querySelector("h3").textContent = title;
+        tools.querySelector('[data-side="before"]').textContent = title;
+        resetOverlay(pair);
+        sliderControl?.remove();
+        sliderControl = null;
+        comparison = window.ITDApprovalViewer.mount(lh, previous, {
+          comparisonSide: "Было",
+          onRetry: () => showSource(selected, true),
+          position: { page: note?.page || 1 },
+          markers: m.notes.filter(n => n.versionId === previous.id),
+          onMarker: n => focusNote(m, n, `ac-note-${n.id}`),
+          onPosition: p => syncPos(viewer, p),
+        });
+      }
+      const source = comparison;
+      await Promise.all([source.ready, rightPreview.ready]);
+      if (source !== comparison || viewer !== rightPreview || note !== selected) return;
+      if (note) await source.focusMarker(note);
+      if (source !== comparison || viewer !== rightPreview || note !== selected) return;
+      updateComparisonTools();
+      renderRail();
+      updateFooter();
+    }
+    if (fixes.length) {
+      const info = el("section", undefined, "ac-compare-context");
+      const originalNote = el("article"), reply = el("article");
+      function selectNote(id) {
+        const n = fixes.find(note => note.id === Number(id));
+        info.dataset.note = n.id;
+        const source = disclosure(`Замечание №${n.number} · лист ${n.page} · v${n.versionNumber}`, "ac-compare-original");
+        source.open = !compactLayout.matches;
+        originalNote.replaceChildren(source);
+        source.append(el("p", n.body), button(`Показать на листе ${n.page} · v${n.versionNumber}`, () => {
+          if (compactLayout.matches) tools.querySelector('[data-side="before"]').click();
+          return comparison?.focusMarker(n);
+        }, "ac-compare-source-link"));
+        if (n.attachments?.length) {
+          const files = disclosure(`Вложения · ${n.attachments.length}`, "ac-compare-files");
+          showAttachments(files, n.attachments);
+          source.append(files);
+        }
+        reply.replaceChildren(el("strong", `Ответ дизайнера к v${v.versionNumber}`), el("p", n.correctionExplanation));
+        updateFooter();
+        return showSource(n);
+      }
+      if (fixes.length > 1) {
+        const picker = select("Проверяемое замечание",
+          fixes.map(n => [n.id, `Замечание №${n.number} · лист ${n.page} · v${n.versionNumber}`]), selected.id, selectNote).querySelector("select");
+        picker.className = "ac-compare-picker";
+        settings.after(picker);
+      }
+      info.append(originalNote, reply);
+      viewHost.append(info);
+      await selectNote(selected.id);
+    } else await showSource();
+    function updateComparisonTools() {
+      warning.textContent = "";
+      syncLabel.textContent = viewer.pageCount > 1 && viewer.pageCount === comparison.pageCount
+        ? "Связать листы, масштаб и прокрутку" : "Связать масштаб и прокрутку";
+      const a = comparison.dimensions,
+        b = viewer.dimensions;
+      if (
+        window.ITDViewer.image(previous.file) &&
+        window.ITDViewer.image(v.file) &&
+        a &&
+        b &&
+        a.width === b.width &&
+        a.height === b.height
+      ) {
+        warning.textContent =
+          "Совмещение по размеру изображения. Проверьте соответствие ракурса самостоятельно.";
+        if (sliderControl) return;
+        const slider = input("Разделитель «Было / Стало»", "range", 50);
+        sliderControl = slider.wrap;
+        sliderControl.className = "ac-comparison-slider";
+        sliderControl.hidden = compactLayout.matches;
+        slider.field.min = 0;
+        slider.field.max = 100;
+        slider.field.oninput = () => {
+          if (compactLayout.matches) return;
+          pair.classList.add("ac-slider");
+          right.style.clipPath = `inset(0 0 0 ${slider.field.value}%)`;
+          pair.dataset.onlyArchive = String(slider.field.value === "100");
+          updateCorrectionChecks(v);
+          updateFooter();
+        };
+        tools.append(slider.wrap);
+      } else if (previous.file.contentType !== v.file.contentType || (a && b && (a.width !== b.width || a.height !== b.height)))
+        warning.textContent = "Размеры или форматы различаются. Сравните листы вручную.";
+      if (viewer.pageCount && comparison.pageCount && viewer.pageCount !== comparison.pageCount) {
+        sync = syncCheck.checked = false;
+        warning.textContent +=
+          " Количество страниц различается; сопоставляйте страницы вручную.";
+      }
+    }
   }
   async function publishFiles() {
+    const projectId = project.id, stage = scope, clientId = project.clientId;
+    const url = route(stage) + "/publish";
+    const sameScope = () => admin() && project?.id === projectId &&
+      project.clientId === clientId && scope === stage;
     const result = await hooks.api(
-      `/api/projects/${project.id}/files?stageId=${scope || "none"}&category=result`,
+      `/api/projects/${projectId}/files?stageId=${stage || "none"}`,
     );
-    const files = result.files.filter((f) => !f.review),
-      chosen = new Set(),
-      operationId = newOperationId();
+    if (!sameScope()) return;
+    const files = result.files.filter((file) => !file.review);
     modal("Направить материалы на согласование", (d) => {
-      d.append(
-        el(
-          "p",
-          "Выберите результаты работы в этом разделе. Документы не включаются автоматически.",
-        ),
-      );
-      if (!files.length)
-        d.append(
-          el(
-            "p",
-            "Нет ненаправленных материалов. Загрузите результаты через «Файлы проекта», затем вернитесь сюда.",
-          ),
-        );
-      for (const f of files) {
-        const label = el("label", f.name),
-          check = el("input");
+      if (!files.length || clientId == null) {
+        d.append(el("p", clientId == null ? "Для отправки назначьте клиента в настройках проекта."
+          : "В этом разделе нет черновиков для отправки."));
+        return;
+      }
+      d.append(el("p", `После отправки ${project.clientName} получит доступ к выбранным файлам.`));
+      const all = input("Выбрать все черновики", "checkbox");
+      d.append(all.wrap);
+      const choices = files.map((file) => {
+        const label = el("label", file.document?.title || file.name), check = el("input");
         check.type = "checkbox";
-        check.onchange = () =>
-          check.checked ? chosen.add(f.id) : chosen.delete(f.id);
+        check.value = String(file.id);
         label.prepend(check);
         d.append(label);
-      }
-      d.append(
-        button("Подтверждаю отправку выбранных", async () => {
-          await hooks.api(route() + "/publish", "POST", {
-            operationId,
-            fileIds: [...chosen],
-            confirm: true,
+        return check;
+      });
+      let lastSelection, operationId, sending = false;
+      const selectedIds = () => choices.filter((c) => c.checked).map((c) => Number(c.value));
+      const send = button("Подтверждаю отправку выбранных", async () => {
+        if (sending || !sameScope()) return;
+        const fileIds = selectedIds();
+        if (!fileIds.length) return;
+        const selection = JSON.stringify(fileIds);
+        if (selection !== lastSelection) {
+          operationId = newOperationId();
+          lastSelection = selection;
+        }
+        sending = true;
+        update();
+        try {
+          await hooks.api(url, "POST", {
+            operationId, fileIds, expectedClientId: clientId, confirm: true,
           });
           d.close();
-          await hooks.refresh();
-          await loadScope(scope);
-          say("Пакет отправлен клиенту одним уведомлением.");
-        }),
-      );
+          try {
+            await hooks.refresh();
+            if (sameScope()) await loadScope(stage);
+          } catch {
+            if (sameScope()) say("Файлы отправлены. Обновите страницу, чтобы увидеть актуальный список.");
+            return;
+          }
+          if (sameScope()) say("Файлы отправлены клиенту на согласование.");
+        } finally {
+          sending = false;
+          update();
+        }
+      }, "primary");
+      const count = el("p");
+      count.setAttribute("role", "status");
+      function update() {
+        const n = selectedIds().length;
+        count.textContent = `Выбрано файлов: ${n} из ${choices.length}`;
+        all.field.indeterminate = n > 0 && n < choices.length;
+        all.field.checked = n === choices.length;
+        all.field.disabled = sending;
+        choices.forEach((c) => { c.disabled = sending; });
+        send.disabled = sending || n === 0;
+      }
+      all.field.onchange = () => {
+        choices.forEach((c) => { c.checked = all.field.checked; });
+        update();
+      };
+      choices.forEach((c) => { c.onchange = update; });
+      update();
+      d.append(count, send);
     });
   }
   function retryVersionRead(receipt) {
     if (!receipt.reading) receipt.reading = receipt.retry().finally(() => { receipt.reading = null; });
     return receipt.reading;
   }
-  function uploadVersion() {
+  async function uploadVersion() {
     const m = current(), v = m.currentVersion;
     if (!admin() || vid !== v.id) return;
     const unread = pendingVersionReads.get(m.id);
@@ -2677,10 +3448,15 @@
       !pendingOpen && !root?.hasAttribute("data-opening-stage");
     const sameMaterial = () => inScope() && mid === m.id;
     const atMaterial = (newVersionId) => sameMaterial() && (vid === v.id || vid === newVersionId);
+    const { maxUploadBytes } = await import("/upload-limits.mjs");
+    if (!active || hooks.getUser() !== uploadUser || project?.id !== destination.projectId ||
+        mid !== m.id || vid !== v.id || document.querySelector("dialog.ac-version-dialog[open]")) return;
     async function showUploaded(result) {
       if (hooks.getUser() !== uploadUser) return;
       const { versionId, versionNumber } = result.review;
-      const receipt = `Версия ${versionNumber} отправлена клиенту.`;
+      const receipt = destination.clientId === null
+        ? `Версия ${versionNumber} загружена в проект без клиента.`
+        : `Версия ${versionNumber} отправлена клиенту.`;
       if (atMaterial(versionId)) say(receipt + " Обновляем просмотр…");
       let generation = epoch;
       try {
@@ -2730,40 +3506,107 @@
     const pending = m.notes.filter((n) => n.status !== "confirmed");
     modal("Отправить исправленную версию", (dialog) => {
       dialog.classList.add("ac-version-dialog");
+      dialog.querySelector("h2").textContent = "Исправленная версия";
       const form = el("form", undefined, "ac-version-form");
       const fields = el("div", undefined, "ac-version-fields");
       const stage = project.stages.find((s) => s.id === m.stageId);
       const context = el("div", undefined, "ac-version-context");
-      context.append(el("h3", displayTitle(m)), el("p",
-        `${stage ? "Этап «" + stage.title + "»" : "Без этапа"} · Версия ${v.versionNumber} → ${v.versionNumber + 1}`));
+      const nextVersion = v.versionNumber + 1;
+      const recipient = project.clientName || project.clientEmail;
+      context.append(el("h3", displayTitle(m)), el("span", `v${v.versionNumber} → v${nextVersion}`, "ac-version-transition"),
+        el("p", `${destination.projectTitle} · ${stage?.title || "Без этапа"} · ${recipient ? "Получатель — " + recipient : "Клиент не назначен"}`, "ac-version-destination"));
+      const details = disclosure("Реквизиты загрузки", "ac-version-binding");
       const receiver = el("div");
       receiver.append(el("p"), el("p"));
-      context.append(receiver);
+      details.append(receiver, el("p", `Текущий файл · ${fileFormat(v.file)} · ${v.file.name}`, "ac-version-old-file"));
+      context.append(details);
       const file = input("Файл новой версии", "file");
       file.field.name = "file";
       file.field.required = true;
-      const previousFile = el("p", `Текущий файл · ${fileFormat(v.file)} · ${v.file.name}`, "ac-version-old-file");
-      context.append(previousFile);
+      file.wrap.classList.add("ac-version-picker");
+      const pickerLabel = el("span", "Выбрать файл");
+      file.wrap.replaceChildren(pickerLabel, file.field);
+      const fileCard = el("div", undefined, "ac-version-selected");
+      const fileSummary = el("div", undefined, "ac-version-selection");
       const fileChange = el("p", "", "ac-file-change");
-      fileChange.hidden = true;
       fileChange.setAttribute("role", "status");
-      form.addEventListener("reset", () => { fileChange.hidden = true; });
+      fileCard.append(fileSummary, file.wrap);
+      const sourcePane = el("section", undefined, "ac-version-file");
+      const report = el("section", undefined, "ac-version-report");
+      const previewBox = disclosure("Предпросмотр новой версии", "ac-version-preview");
+      previewBox.hidden = true;
+      const host = el("div", undefined, "ac-media-host");
+      previewBox.append(host);
+      let filePreview;
+      function clearFilePreview() {
+        filePreview?.dispose();
+        filePreview = null;
+        host.replaceChildren();
+      }
+      function displayFilePreview() {
+        const selected = file.field.files[0];
+        if (!selected || !previewBox.open || filePreview) return;
+        filePreview = window.ITDApprovalViewer.mount(host, {
+          file: { name: selected.name, contentType: selected.type }, versionNumber: v.versionNumber + 1,
+        }, { localFile: selected, onRetry: () => { clearFilePreview(); displayFilePreview(); } });
+      }
+      previewBox.addEventListener("toggle", displayFilePreview);
+      dialog.addEventListener("close", clearFilePreview, {once:true});
+      function clearSelection() {
+        pickerLabel.textContent = "Выбрать файл";
+        fileSummary.replaceChildren(el("strong", "Новый файл"));
+        fileChange.hidden = previewBox.hidden = true;
+        fileChange.classList.remove("is-selected");
+        previewBox.open = false;
+        clearFilePreview();
+      }
+      clearSelection();
+      form.addEventListener("reset", clearSelection);
       file.field.addEventListener("change", () => {
         const nextFile = file.field.files[0];
-        fileChange.hidden = !nextFile;
+        clearSelection();
+        if (nextFile?.size > maxUploadBytes) {
+          file.field.value = "";
+          fileChange.hidden = false;
+          fileChange.textContent = `Файл «${nextFile.name}» слишком большой. Выберите файл размером до ${maxUploadBytes / (1024 * 1024)} МБ.`;
+          return;
+        }
         if (!nextFile) return;
+        fileSummary.replaceChildren(fileIdentity(nextFile));
+        pickerLabel.textContent = "Заменить";
+        previewBox.hidden = !window.ITDViewer.supported({ contentType: nextFile.type });
+        previewBox.open = !previewBox.hidden && !compactLayout.matches;
+        if (!previewBox.hidden) displayFilePreview();
+        fileChange.hidden = false;
         const before = fileFormat(v.file), after = fileFormat(nextFile);
-        fileChange.textContent = before === after ? `Новый файл · ${after} · ${nextFile.name}`
-          : `Формат изменится: ${before} → ${after}. Клиент получит файл «${nextFile.name}».`;
+        fileChange.classList.add("is-selected");
+        fileChange.textContent = before === after ? "Файл выбран" : `Файл выбран · ${before} → ${after}`;
       });
-      fields.append(context, file.wrap, fileChange);
+      sourcePane.append(fileCard, fileChange);
+      fields.append(context, sourcePane, report, previewBox);
       const general = (m.returnComments || []).filter((c) => c.versionId === v.id);
-      if (general.length || pending.length) fields.append(el("h3", "Замечания клиента"));
-      for (const c of general) fields.append(generalNote(c));
+      report.append(el("h3", general.length || pending.length ? "Замечания клиента" : "Отчёт об изменениях"));
+      function originalFiles(parent, attachments) {
+        if (!attachments?.length) return;
+        const group = disclosure(`Исходные вложения · ${attachments.length}`, "ac-version-attachments");
+        showAttachments(group, attachments);
+        parent.append(group);
+      }
+      for (const c of general) {
+        const card = generalNote({...c, attachments: []});
+        originalFiles(card, c.attachments);
+        report.append(card);
+      }
       const rows = pending.map((n) => {
         const group = el("fieldset", undefined, "ac-resolution");
         group.append(el("legend", `Отметка ${n.number} · лист ${n.page} · v${n.versionNumber}`),
           el("p", n.body, "ac-note-body"));
+        originalFiles(group, n.attachments);
+        const returned = n.status === "reopened" && n.history.findLast(e => e.type === "reopened");
+        if (returned) {
+          group.append(el("strong", `Причина возврата · v${returned.versionNumber}`), el("p", returned.body, "ac-note-body"));
+          originalFiles(group, returned.attachments);
+        }
         const choices = el("div", undefined, "ac-resolution-options");
         const fixed = input("Исправлено", "radio");
         const open = input("Осталось исправить", "radio");
@@ -2784,7 +3627,7 @@
           choices.append(choice.wrap);
         }
         group.append(choices, explanation.wrap);
-        fields.append(group);
+        report.append(group);
         return { n, fixed: fixed.field, explanation: explanation.field };
       });
       const description = input(rows.length ? "Другие изменения в файле (необязательно)" : "Что изменено", "textarea");
@@ -2794,12 +3637,12 @@
       if (rows.length) {
         const otherChanges = disclosure("Добавить другие изменения", "ac-additional-changes");
         otherChanges.append(description.wrap);
-        fields.append(otherChanges);
-      } else fields.append(description.wrap);
+        report.append(otherChanges);
+      } else report.append(description.wrap);
       const actions = el("div", undefined, "ac-version-actions");
-      const status = el("p", `Клиент получит версию ${v.versionNumber + 1} для повторной проверки.`, "ac-version-status");
+      const status = el("p", "Ещё не отправлено", "ac-version-status");
       status.setAttribute("role", "status");
-      const send = el("button", "Отправить новую версию", "primary");
+      const send = el("button", recipient ? `Отправить версию ${nextVersion} клиенту · ${recipient}` : `Загрузить версию ${nextVersion} в проект`, "primary");
       send.type = "submit";
       const reload = button("Открыть актуальную версию", async () => {
         reload.disabled = true;
@@ -2847,7 +3690,7 @@
         let result;
         try {
           result = await window.ITDUploads.send(form, {
-            category: "result", stageId: m.stageId, materialId: m.id, expectedVersionId: v.id,
+            category: v.file.category, stageId: m.stageId, materialId: m.id, expectedVersionId: v.id,
             correctionReport: { description: summary, resolutions },
           });
         } catch (error) {
@@ -2901,9 +3744,13 @@
       const shown = await loadScope(detail.material.stageId || 0, {
         mid: id,
         vid: requested,
-        panel: options.panel,
+        panel: options.panel === "revision" ? "notes" : options.panel,
         requireMaterial: true,
       });
+      if (shown && pendingOpen === token && options.panel === "revision" && admin() && mid === id) {
+        if (requested === vid && current()?.currentVersion.id === vid) uploadVersion();
+        else say("Версия изменилась. Откройте актуальный материал для загрузки исправления.");
+      }
       return !!shown && pendingOpen === token;
     } finally {
       if (pendingOpen === token) pendingOpen = null;
@@ -2924,7 +3771,7 @@
       context: {
         versionId: vid, position: viewer.position, panel: root.dataset.mobile,
         scroll: listHost.scrollTop, railScroll: rail.querySelector(".ac-rail-body")?.scrollTop || 0,
-        discussionOpen: !!discussion?.open, comment, properties,
+        discussionOpen: !!discussion?.open, properties,
         historyOpen: !!rail.querySelector(".ac-history")?.open,
         noteFilter: rail.querySelector(".ac-notes select")?.value,
         openSections: ["ac-note-filter", "ac-properties", "ac-view-history", "ac-correction-report"]
@@ -3001,7 +3848,14 @@
     onTab,
     showPackage,
     openDiscussion: () => {
-      if (root && active) panel("notes");
+      if (root && active) {
+        panel("notes");
+        const discussion = rail?.querySelector(".ac-discussion");
+        if (discussion) {
+          discussion.open = true;
+          discussion.querySelector("textarea")?.focus();
+        }
+      }
     },
   };
 })();

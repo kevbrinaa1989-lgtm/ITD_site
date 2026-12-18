@@ -37,7 +37,7 @@
         versions: ordered,
         stage,
         document,
-        title: document
+        title: document && !file.review
           ? file.document?.title || file.name.replace(/\.[^.]+$/, "")
           : globalThis.ITDProjectState.materialLabel({
               title: file.review?.title,
@@ -45,7 +45,7 @@
               originalName: ordered.at(-1).name,
             }),
         type: format(file),
-        status: file.review?.status || null,
+        status: file.review?.reopenedNoteId ? "changes_requested" : file.review?.status || null,
       };
     });
   }

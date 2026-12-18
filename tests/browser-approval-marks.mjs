@@ -48,13 +48,13 @@ try {
   }
   async function submit(page) {
     await summary(page);
-    await button(page.getByRole("dialog"), "Подтверждаю отправку").click();
+    await button(page.getByRole("dialog"), /^Отправить \d+ решени[еяй]$/).click();
     await page.getByText(/Пакет принят/).waitFor();
   }
 
   const author = await enter();
   const form = author.getByRole("dialog"), sheet = author.locator(".ac-sheet");
-  const field = form.getByLabel("Текст замечания", { exact: true });
+  const field = form.getByLabel("Что нужно изменить?", { exact: true });
   const marks = [
     { page: 1, x: 0.32, y: 0.44, body: "Уточнить ширину прохода у дивана." },
     { page: 1, x: 0.76, y: 0.66, body: "Подписать ширину дверного проёма." },
@@ -90,6 +90,7 @@ try {
   await button(form, "Добавить ещё одну отметку").click();
   await putPoint(author, { x: 0.58, y: 0.6 });
   await field.fill(marks[1].body);
+  await form.locator(".ac-composer-marks summary").click();
   await button(form, "Переместить отметку · стр. 1").click();
   await putPoint(author, marks[1]);
   await button(form, "Добавить ещё одну отметку").click();
@@ -110,6 +111,8 @@ try {
   const firstPin = button(sheet, "Замечание 1: " + marks[0].body);
   await firstPin.click();
   assert.equal(await field.inputValue(), marks[0].body);
+  await form.getByText("Черновик сохранён", { exact: true }).waitFor();
+  await button(form, "Закрыть").click();
   await saved(author);
   await author.context().close();
 
@@ -118,12 +121,12 @@ try {
   await button(mobileEditor.locator(".ac-sheet"), "Замечание 1: " + marks[0].body).tap();
   await button(mobileForm, "Добавить ещё одну отметку").tap();
   await putPoint(mobileEditor, { x: 0.82, y: 0.37 }, true);
-  await mobileForm.getByLabel("Текст замечания").fill("Временная отметка");
+  await mobileForm.getByLabel("Что нужно изменить?").fill("Временная отметка");
   await mobileForm.locator(".ac-composer-marks summary").tap();
   await button(mobileForm, "Убрать отметку").tap();
   const general = "Уточните размеры в трёх отмеченных местах.";
-  await mobileForm.getByLabel("Текст замечания").fill(general);
-  await button(mobileForm, "Подготовить и далее").tap();
+  await mobileForm.getByLabel("Что нужно изменить?").fill(general);
+  await button(mobileForm, "Готово и далее").tap();
   await saved(mobileEditor);
   entry = (await state()).draft.entries[0];
   verifyMarks(entry.markers);
@@ -174,6 +177,11 @@ try {
   await saved(phone);
   await shot(phone, "marks-ready-mobile");
   assert.equal((await state()).materials[0].currentVersion.status, "changes_requested");
+  await summary(phone);
+  const emptyPacket = phone.getByRole("dialog");
+  await emptyPacket.getByText("Подготовленных решений пока нет.", { exact: true }).waitFor();
+  await emptyPacket.getByText("Остаются без решения · 1", { exact: true }).waitFor();
+  await button(emptyPacket, "Закрыть").tap();
   const awaitingClient = "Ожидает согласования клиента";
   await action(studio, "Обновить данные");
   await studio.locator(".ac-material.is-selected").getByText(awaitingClient, { exact: true }).waitFor();
@@ -253,7 +261,7 @@ try {
   const add = button(largeForm, "Добавить ещё одну отметку");
   await add.click();
   await putPoint(large, { x: 0.95, y: 0.95 });
-  await largeForm.getByLabel("Текст замечания").fill("Сотая отметка");
+  await largeForm.getByLabel("Что нужно изменить?").fill("Сотая отметка");
   assert.ok(await add.isDisabled());
   assert.match(await add.getAttribute("title"), /100/);
   await button(largeForm, "Закрыть").click();
@@ -266,8 +274,8 @@ try {
   assert.ok(await add.isEnabled());
   await add.click();
   await putPoint(large, { x: 0.92, y: 0.92 });
-  await largeForm.getByLabel("Текст замечания").fill("Перенесённая сотая отметка");
-  await button(largeForm, "Подготовить и далее").click();
+  await largeForm.getByLabel("Что нужно изменить?").fill("Перенесённая сотая отметка");
+  await button(largeForm, "Готово и далее").click();
   await saved(large);
   await submit(large);
   const full = (await state()).materials.find(m => m.id === target.id);

@@ -50,12 +50,12 @@ try {
   const search = page => page.getByRole("searchbox", { name: "Найти материал" });
   const countChecked = page => page.locator(".ac-material input:checked").count();
   const approval = page => button(page, "Согласовать и далее");
-  const saveChanges = page => button(page.locator(".ac-footer"), "Сохранить правки и далее");
+  const saveChanges = page => button(page.locator(".ac-footer"), "Готово и далее");
   async function approveWithRemarks(page) {
     await notes(page);
     await button(page.locator(".ac-rail"), "Согласовать с замечаниями").click();
   }
-  const missing = "Чтобы согласовать материал, просмотрите все страницы. Просмотрено 2 из 5. Осталось 3";
+  const missing = "Версия 1. Просмотрено 2 из 5. Осталось 3. Откройте лист 2.";
 
   const client = await login();
   await center(client);
@@ -105,7 +105,7 @@ try {
   await button(client, "Повторить сохранение просмотра").click();
   await client.getByText("Просмотрено 2 из 5", { exact: true }).waitFor();
   await button(client, "Нужны правки").click();
-  await dialog(client).getByLabel("Текст замечания").fill("Проверить размер на листе 2");
+  await dialog(client).getByLabel("Что нужно изменить?").fill("Проверить размер на листе 2");
   await button(dialog(client), "Закрыть").click();
   await saved(client);
   await saveChanges(client).waitFor();
@@ -134,12 +134,12 @@ try {
   for (const n of [2, 3, 4]) {
     await button(client, "Открыть непросмотренную страницу").click();
     await client.getByText(`Страница ${n} из 5`, { exact: true }).waitFor();
-    if (n < 4) await client.locator(".ac-view-feedback").getByText(new RegExp(`Осталось ${4 - n}$`)).waitFor();
+    if (n < 4) await client.locator(".ac-view-feedback").getByText(new RegExp(`Откройте лист ${n + 1}\\.$`)).waitFor();
   }
   await client.getByText("Все страницы просмотрены", { exact: true }).waitFor();
   assert.equal(await client.locator(".ac-view-feedback").count(), 0);
   await editDraftRemark(client, "Проверить размер на листе 2");
-  await dialog(client).getByLabel("Текст замечания").fill("");
+  await dialog(client).getByLabel("Что нужно изменить?").fill("");
   await button(dialog(client), "Закрыть").click();
   await closeNotes(client);
   await approval(client).click();
@@ -156,7 +156,7 @@ try {
   assert.equal(draftOf(await state(), returned).decision, "changes_requested");
   await view(client, textOnly);
   await button(client, "Нужны правки").click();
-  await dialog(client).getByLabel("Текст замечания").fill("Черновой вопрос о габаритах");
+  await dialog(client).getByLabel("Что нужно изменить?").fill("Черновой вопрос о габаритах");
   await button(dialog(client), "Закрыть").click();
   await saved(client);
   // Older drafts may contain a pin without any general comment or decision.
@@ -213,7 +213,7 @@ try {
     (SELECT count(*) FROM review_notifications) AS notifications, (SELECT count(*) FROM approval_notes) AS pins`)[0];
   const before = totals();
   const [response] = await Promise.all([client.waitForResponse(r => r.url().endsWith(path + "/submit")),
-    button(dialog(client), "Подтверждаю отправку").click()]);
+    button(dialog(client), /^Отправить \d+ решени[еяй]$/).click()]);
   await client.getByText(/Пакет принят/).waitFor();
   const receipt = await response.json();
   const replay = await f.api(path + "/submit", response.request().postDataJSON(), clientUser.cookie);

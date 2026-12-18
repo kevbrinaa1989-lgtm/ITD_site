@@ -1,4 +1,6 @@
+import { openProjectActions } from "./browser-navigation.mjs";
 import { openGlobal, openProject } from "./browser-navigation.mjs";
+import { confirmFixtureReview } from "./approval-fixture.mjs";
 import { prepareFixtureUpload } from "./upload-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, mkdir } from "node:fs/promises";
@@ -215,13 +217,15 @@ try {
       await p.waitForFunction(
         () =>
           document.querySelectorAll("#workspace-metrics [data-metric]")
-            .length === 6 &&
+            .length === 4 &&
           !document
             .querySelector("#workspace-message")
             .textContent.includes("Загрузка"),
       );
     }
     async function filterProject(p) {
+      const filters = p.locator(".studio-filters");
+      if (!(await filters.evaluate(el=>el.open))) await filters.locator("summary").click();
       await p
         .locator("#workspace-project-filter")
         .selectOption(String(project.id));
@@ -298,7 +302,7 @@ try {
       ),
     );
     assert.ok(
-      (await admin.locator("#workspace-calendar").textContent()).includes(
+      (await admin.locator("#workspace-calendar").getAttribute("title")).includes(
         "America/Los_Angeles",
       ),
     );
@@ -309,14 +313,12 @@ try {
     for (const key of [
       "activeProjects",
       "pendingApproval",
-      "changesRequested",
-      "unansweredThreads",
+      "attention",
       "todayTasks",
-      "overdueTasks",
     ])
       assert.equal(
         await admin.locator(`[data-metric="${key}"] strong`).textContent(),
-        String(expected.counts[key]),
+        String(key === "attention" ? expected.attention.length : expected.counts[key]),
       );
     assert.equal(await admin.evaluate(() => window.__workspaceXSS), undefined);
     assert.equal(await admin.locator("#workspace-attention script").count(), 0);
@@ -345,15 +347,42 @@ try {
     await admin
       .locator("#workspace-type-filter")
       .selectOption("unanswered_comment");
+    const returnedCard = admin.locator(
+      `#workspace-attention > [data-material-id="${changes.review.materialId}"]`,
+    );
+    await returnedCard.waitFor({ state: "visible" });
+    await admin.evaluate(() => window.dispatchEvent(new Event("blur")));
+    const corrected = await upload("Исправленный материал стены.jpg", {
+      materialId: changes.review.materialId,
+      expectedVersionId: changes.review.versionId,
+    });
+    await admin.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await returnedCard.waitFor({ state: "detached" });
+    const correctedWaiting = admin.locator(
+      `#workspace-waiting [data-version-id="${corrected.review.versionId}"]`,
+    );
+    if (!(await admin.locator("#workspace-waiting").evaluate(el=>el.open))) await admin.locator("#workspace-waiting > summary").click();
+    await correctedWaiting.waitFor({ state: "visible" });
+    await admin.evaluate(() => window.dispatchEvent(new Event("blur")));
+    const clientPost = (path, body) => api(path, { cookie: ownerCookie, body });
+    await confirmFixtureReview(clientPost, corrected.review.versionId);
+    await clientPost(`/api/material-versions/${corrected.review.versionId}/decision`, {
+      decision: "approved", confirm: true, expectedRevision: 0,
+    });
+    await admin.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await correctedWaiting.waitFor({ state: "detached" });
+    assert.equal(await returnedCard.count(), 0);
+    assert.equal(await admin.locator("#workspace-type-filter").inputValue(), "unanswered_comment");
+    assert.equal(await admin.locator("#workspace-project-filter").inputValue(), String(project.id));
     const oldThread = admin
       .locator(
-        "#workspace-attention > .workspace-section .workspace-attention-card",
+        "#workspace-attention > .workspace-attention-card",
       )
       .and(
         admin.locator(`[data-material-id="${mid}"][data-version-id="${v1}"]`),
       );
     await oldThread
-      .getByRole("button", { name: "Открыть материал →", exact: true })
+      .getByRole("button", { name: "Ответить клиенту →", exact: true })
       .click();
     await admin.waitForFunction(
       (id) =>
@@ -362,19 +391,17 @@ try {
       v1,
     );
     assert.equal(await admin.locator("#project-title").textContent(), title);
-    assert.ok(
-      (await admin.locator(".ac-rail").textContent()).includes(
-        "Историческая версия",
-      ),
-    );
+    await admin.locator(".ac-rail .ac-discussion[open] textarea").waitFor({state:"visible"});
+    assert.ok((await admin.locator(".ac-rail").textContent()).includes("Архивная версия"));
     assert.equal(
       (await api("/api/admin/workspace", { cookie: adminCookie })).counts
         .unansweredThreads,
-      expected.counts.unansweredThreads,
+      expected.counts.unansweredThreads - 1,
     );
     await dashboard(admin);
     await filterProject(admin);
     await admin.locator("#workspace-type-filter").selectOption("");
+    await admin.locator("#workspace-deadline-section > summary").click();
     const stageCard = admin
       .locator("#workspace-deadlines .workspace-attention-card")
       .filter({ hasText: "Планировка со сроком" })
@@ -386,7 +413,7 @@ try {
       .getByRole("button", { name: "Открыть этап →", exact: true })
       .click();
     await admin
-      .locator("#project-route .route-stage-heading h2")
+      .locator("#project-route .overview-stage-title h2")
       .getByText("Планировка со сроком")
       .waitFor();
     assert.equal(await admin.locator("#tab-stages").count(), 0);
@@ -396,7 +423,7 @@ try {
     );
     assert.match(
       await admin
-        .locator("#project-route .route-stage-heading h2")
+        .locator("#project-route .overview-stage-title h2")
         .textContent(),
       /Планировка со сроком/,
     );
@@ -584,12 +611,10 @@ try {
       ["Клиенты →", "clients"],
       ["Открыть проекты →", "projects"],
       ["Запросы на восстановление →", "recovery"],
-      ["Создать проект →", "create-project"],
+      ["Новый проект", "create-project"],
     ]) {
-      await admin
-        .locator(".workspace-quick-actions")
-        .getByRole("button", { name: target, exact: true })
-        .click();
+      if (key === "create-project") await admin.getByRole("button",{name:target,exact:true}).click();
+      else await openGlobal(admin,key);
       if (key !== "create-project")
         assert.equal(
           await admin.locator(`#tab-${key}`).getAttribute("aria-selected"),
@@ -609,6 +634,7 @@ try {
       await dashboard(admin);
     }
     await openProject(admin, title);
+    await openProjectActions(admin);
     await admin
       .locator("#project-actions")
       .getByRole("button", { name: "Добавить этап", exact: true })
@@ -717,12 +743,9 @@ try {
       await client.locator("#settings-stage-management").isVisible(),
       false,
     );
+    await client.locator("#project-route .overview-picker select").selectOption({label:"Этап с проверенными датами"});
     await client
-      .locator("#project-route .route-step")
-      .filter({ hasText: "Этап с проверенными датами" })
-      .click();
-    await client
-      .locator("#project-route .route-stage-heading h2")
+      .locator("#project-route .overview-stage-title h2")
       .getByText("Этап с проверенными датами")
       .waitFor();
     assert.equal(

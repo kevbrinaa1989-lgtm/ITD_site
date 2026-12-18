@@ -23,7 +23,7 @@ try {
     viewport: { width: 1568, height: 1000 },
   });
   const page = await desktop.newPage();
-  async function enter(page, login = false) {
+  async function enter(page, login = false, beforeReview) {
     if (login) {
       await page.goto(f.base + "/cabinet");
       await page.locator("#login-email").fill(f.clients[0].email);
@@ -31,6 +31,7 @@ try {
       await page.locator("#login-form .primary").click();
     }
     await openProject(page, project.id, { client: true });
+    if (beforeReview) await beforeReview();
     await page.locator("#tab-review").click();
     await page.locator(".ac-sheet canvas").waitFor();
   }
@@ -76,13 +77,12 @@ try {
       Math.round(view.height),
     );
   };
-  await page.route("**/api/approval-center/projects/*/stages/*", async (request) => {
+  await enter(page, true, () => page.route("**/api/approval-center/projects/*/stages/*", async (request) => {
     const summaryButton = page.locator(".ac-package");
     assert.equal(await summaryButton.isDisabled(), true);
     assert.equal(await summaryButton.textContent(), "К отправке");
     await request.continue();
-  }, { times: 1 });
-  await enter(page, true);
+  }, { times: 1 }));
   await page.getByText("Все страницы просмотрены", { exact: true }).waitFor();
   assert.equal(
     (await state()).materials.filter((m) => m.versions[0].viewedPages > 0)
@@ -143,6 +143,17 @@ try {
   await mobile.getByText("Все страницы просмотрены", { exact: true }).waitFor();
   await saved(mobile);
   await snapshot(mobile, "approval-mobile");
+  await mobile.setViewportSize({ width: 844, height: 390 });
+  await mobile.waitForFunction(() => {
+    const area = document.querySelector(".ac-viewport");
+    const sheet = area.querySelector("canvas").getBoundingClientRect();
+    return sheet.width >= area.clientWidth * 0.9 && area.clientHeight >= 125;
+  });
+  const landscapeQueue = mobile.getByRole("button", { name: "Материалы", exact: true });
+  await landscapeQueue.click();
+  await mobile.locator(".ac-list-pane").waitFor({ state: "visible" });
+  await mobile.locator(".ac-material.is-selected .ac-material-open").click();
+  await mobile.locator(".ac-approve").waitFor({ state: "visible" });
   await mobile.setViewportSize({ width: 320, height: 640 });
   try {
     await mobile.waitForFunction(() => {
@@ -161,7 +172,10 @@ try {
   await button(mobile, "На весь экран").click();
   await button(mobile, "Выйти из полноэкранного режима").click();
   await button(mobile, "Увеличить масштаб").click();
-  assert.ok((await mobile.locator(".ac-sheet").boundingBox()).width > 390);
+  await mobile.waitForFunction(() => {
+    const page = document.querySelector('.ac-sheet canvas[aria-label="План перегородок.pdf, страница 2"]');
+    return page && page.getBoundingClientRect().width > 390;
+  });
   await button(mobile, "125%").click();
   await queue(mobile);
   await mobile.getByRole("searchbox").fill("перегородок");
@@ -171,7 +185,7 @@ try {
   let dialog = mobile.getByRole("dialog");
   await mobile.setViewportSize({ width: 390, height: 475 });
   await dialog
-    .getByLabel("Текст замечания")
+    .getByLabel("Что нужно изменить?")
     .fill("Уточнить ширину дверного проёма");
   await mobile.waitForFunction(() => {
     const action = document.querySelector("dialog[open] .primary");
@@ -183,16 +197,18 @@ try {
   await button(dialog, "Поставить отметку на документе").click();
   const sheet = mobile.locator(".ac-sheet");
   await sheet.click({ position: { x: 100, y: 120 } });
-  await dialog.getByLabel("Текст замечания").waitFor();
+  await dialog.getByLabel("Что нужно изменить?").waitFor();
   await button(dialog, "Закрыть").click();
   await saved(mobile);
   await mobile.reload();
   await enter(mobile);
   await editDraftRemark(mobile, "Уточнить ширину дверного проёма");
   assert.equal(
-    await dialog.getByLabel("Текст замечания").inputValue(),
+    await dialog.getByLabel("Что нужно изменить?").inputValue(),
     "Уточнить ширину дверного проёма",
   );
+  await button(dialog, "Показать на листе 2").waitFor();
+  await dialog.locator(".ac-composer-marks summary").click();
   await button(dialog, "Переместить отметку · стр. 2").waitFor();
   await button(dialog, "Закрыть").click();
   await closeNotes(mobile);
@@ -201,15 +217,15 @@ try {
   await button(dialog, "Изменить").first().click();
   await heading(mobile, "План помещений");
   await button(mobile, "Нужны правки").click();
-  await dialog.getByLabel("Текст замечания").fill("Изменить высотную отметку");
-  await button(dialog, "Подготовить и далее").click();
+  await dialog.getByLabel("Что нужно изменить?").fill("Изменить высотную отметку");
+  await button(dialog, "Готово и далее").click();
   // Materials 3 and 4 already have decisions, so editing 2 opens 5 again.
   await heading(mobile, "План перегородок");
   await summary(mobile);
   await dialog
-    .getByText("Подготовлено: 2 согласований · 1 на доработку")
+    .getByText("К согласованию · 2 На доработку · 1")
     .waitFor();
-  await button(dialog, "Подтверждаю отправку").click();
+  await button(dialog, /^Отправить \d+ решени[еяй]$/).click();
   await mobile.getByText(/Пакет принят/).waitFor();
   const final = await state();
   assert.equal(final.packages.length, 1);

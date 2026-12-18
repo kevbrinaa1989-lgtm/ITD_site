@@ -73,7 +73,7 @@ test("pinned storage survives process restarts and restores complete verified ba
     const {user}=await json(server,"/api/register",{method:"POST",body:{name:"Temporary client",email:clientEmail,password}},201);
     const project=await json(server,"/api/projects",{method:"POST",cookie:admin,body:{title:"Persistent project",clientId:user.id}},201);
     const stage=await json(server,`/api/projects/${project.id}/stages`,{method:"POST",cookie:admin,body:{title:"Approved design",status:"completed",description:"Keep this description"}},201);
-    const file=await json(server,`/api/projects/${project.id}/files`,{method:"POST",cookie:admin,body:{name:"contract.txt",contentType:"text/plain",category:"document",stageId:stage.id,data:document.toString("base64")}},201);
+    const file=await json(server,`/api/projects/${project.id}/files`,{method:"POST",cookie:admin,body:{name:"contract.txt",contentType:"text/plain",category:"document",stageId:stage.id,review:true,data:document.toString("base64")}},201);
     const session=await login(server,clientEmail,password);
     await server.stop();server=null;
     const beforeBind={database:await readFile(join(dataDir,"itd.sqlite")),files:await fingerprint(join(dataDir,"files"))};
@@ -93,7 +93,7 @@ test("pinned storage survives process restarts and restores complete verified ba
         const current=await json(server,"/api/me",{cookie:session});assert.equal(current.user.id,user.id);
         const {projects}=await json(server,"/api/projects",{cookie});
         assert.equal(projects.length,1);assert.equal(projects[0].title,"Persistent project");
-        assert.deepEqual(projects[0].stages,[{id:stage.id,title:"Approved design",status:"completed",description:"Keep this description",startDate:null,plannedEndDate:null}]);
+        assert.deepEqual(projects[0].stages,[{id:stage.id,title:"Approved design",status:"pending_approval",description:"Keep this description",startDate:null,plannedEndDate:null}]);
         assert.equal(projects[0].files[0].category,"document");assert.equal(projects[0].files[0].stageId,stage.id);
         const response=await request(server,`/api/files/${file.id}/download`,{cookie});assert.equal(response.status,200);assert.deepEqual(Buffer.from(await response.arrayBuffer()),document);
         await login(server,adminEmail,password);

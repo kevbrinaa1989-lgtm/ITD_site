@@ -11,10 +11,11 @@
   const states = new Map();
   let h,
     project,
-    album = false,
+    publication = null,
     detailFileId = null,
     opener,
     scopeFiles = null,
+    scopeError = "",
     scopeEpoch = 0;
   const state = () => {
     if (!states.has(project.id))
@@ -36,9 +37,10 @@
     return a;
   }
   function reviewStatus(review) {
-    if (!review) return "Без согласования";
+    if (!review) return "Черновик · Только студии";
+    if (review.reopenedNoteId) return "Повторная доработка";
     const studio = h.getUser()?.role === "admin";
-    if (review.canApproveAfterCorrection)
+    if (review.canApproveAfterCorrection || review.correctionsConfirmed)
       return studio ? "Ожидает согласования клиента" : "Можно согласовать";
     if (review.status === "pending_approval" && review.versionNumber > 1)
       return studio ? "Ожидает проверки клиента" : "Проверить исправления";
@@ -48,6 +50,127 @@
     const b = node("span", reviewStatus(e.file.review), "library-status");
     b.dataset.status = e.status || "ordinary";
     return b;
+  }
+  function preparePublication(items, filters) {
+    const user = h.getUser();
+    if (user?.role !== "admin") {
+      publication = null;
+      return;
+    }
+    const key = JSON.stringify([user.id, project.id, project.clientId, filters.stage,
+      filters.category, filters.query, filters.type]);
+    if (publication?.key !== key) {
+      publication = {
+        key, projectId: project.id, clientId: project.clientId, stage: filters.stage,
+        selected: new Set(), operationId: null, busy: false, message: "", retry: false,
+      };
+    }
+    publication.available = new Set(items.filter((e) => !e.file.review).map((e) => e.file.id));
+    for (const id of publication.selected) {
+      if (!publication.available.has(id)) {
+        publication.selected.delete(id);
+        publication.operationId = null;
+      }
+    }
+  }
+  function updatePublicationControls() {
+    const p = publication;
+    const panel = $("library-publication");
+    panel.hidden = !p || (!p.available.size && !p.message);
+    if (panel.hidden) {
+      $("library-selection-count").textContent = "";
+      $("library-publication-info").textContent = "";
+      $("library-publish").disabled = true;
+      return;
+    }
+    const all = $("library-select-drafts");
+    const locked = p.busy || p.clientId == null;
+    all.closest(".library-publication-actions").hidden = !p.available.size;
+    all.checked = !!p.available.size && p.available.size === p.selected.size;
+    all.indeterminate = p.selected.size > 0 && !all.checked;
+    all.disabled = locked;
+    $("library-selection-count").textContent = `Выбрано ${p.selected.size} из ${p.available.size}`;
+    const send = $("library-publish");
+    send.disabled = locked || !p.selected.size;
+    send.textContent = p.busy ? "Отправляем…" : p.retry ? "Повторить отправку" : "Отправить на согласование";
+    $("library-publication-info").textContent = p.message || (p.clientId == null
+      ? "Назначьте клиента в настройках проекта, чтобы отправить файлы на согласование."
+      : `После отправки выбранные файлы увидит ${project.clientName || "клиент проекта"}.`);
+    for (const input of $("library-content").querySelectorAll("input[data-publish-file]")) {
+      input.checked = p.selected.has(Number(input.dataset.publishFile));
+      input.disabled = locked;
+    }
+  }
+  function changeSelection(ids, checked) {
+    const p = publication;
+    if (!p || p.busy || p.clientId == null) return;
+    for (const id of ids) {
+      if (checked && p.available.has(id)) p.selected.add(id);
+      else p.selected.delete(id);
+    }
+    p.operationId = null;
+    p.message = "";
+    p.retry = false;
+    updatePublicationControls();
+  }
+  function fileStatus(e) {
+    if (e.file.review || !publication || publication.clientId == null) return badge(e);
+    const label = node("label", undefined, "library-choice library-draft-choice");
+    const input = node("input");
+    input.type = "checkbox";
+    input.dataset.publishFile = String(e.file.id);
+    input.setAttribute("aria-label", `Выбрать для отправки: ${e.title}`);
+    input.addEventListener("change", () => changeSelection([e.file.id], input.checked));
+    label.append(input, node("span", reviewStatus(null)));
+    return label;
+  }
+  async function publishSelected() {
+    const p = publication;
+    if (!p || p.busy || p.clientId == null || !p.selected.size) return;
+    const user = h.getUser();
+    const ids = [...p.selected];
+    // Keep this key for a retry if the browser misses the server's response.
+    p.operationId ||= Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+    p.busy = true;
+    p.message = "";
+    p.retry = false;
+    updatePublicationControls();
+    try {
+      const scope = p.stage === "unassigned" ? 0 : p.stage;
+      const result = await h.api(`/api/approval-center/projects/${p.projectId}/stages/${scope}/publish`, "POST", {
+        fileIds: ids, operationId: p.operationId, expectedClientId: p.clientId, confirm: true,
+      });
+      if (user !== h.getUser() || project?.id !== p.projectId || project.clientId !== p.clientId) return;
+      if (publication === p) {
+        const reviews = new Map(ids.map((id, index) => [id, result.materials[index]]));
+        scopeEpoch++;
+        scopeFiles = (scopeFiles ?? project.files).map((file) =>
+          reviews.has(file.id) ? { ...file, review: reviews.get(file.id) } : file);
+        p.selected.clear();
+        p.operationId = null;
+        p.message = `Отправлено на согласование · ${ids.length}. Файлы доступны клиенту.`;
+        render();
+      }
+      try {
+        await h.refresh({ versionProjectId: p.projectId });
+      } catch {
+        p.message += " Обновите страницу, чтобы увидеть последние данные проекта.";
+      }
+    } catch (error) {
+      if (publication !== p) return;
+      p.retry = !error.status || error.status >= 500;
+      p.message = p.retry
+        ? "Не удалось получить подтверждение отправки. Повторите отправку."
+        : error.message;
+      if (error.status === 409) {
+        p.operationId = null;
+        try { await h.refresh({ versionProjectId: p.projectId }); }
+        catch { p.message += " Обновите страницу перед следующей попыткой."; }
+      }
+    } finally {
+      p.busy = false;
+      if (publication === p) updatePublicationControls();
+    }
   }
   function fileType(e) {
     const icon = node("span", e.type, "library-file-type");
@@ -61,6 +184,20 @@
       requestAnimationFrame(() => scrollTo(0, position));
     }).catch((error) => h.message(error.message, true));
   }
+  function reviewLinks(container, entry) {
+    if (!entry.file.review) return;
+    container.append(button(
+      entry.versions.length > 1
+        ? `Версии · ${entry.versions.length} · комментарии и согласование`
+        : "Комментарии и согласование",
+      () => openReview(entry.file), "library-history",
+    ));
+    if (entry.matchFile && entry.matchFile.id !== entry.file.id)
+      container.append(button(
+        `Открыть архивную версию ${entry.matchFile.review.versionNumber} · ${entry.matchFile.name}`,
+        () => openReview(entry.matchFile), "library-archive-match",
+      ));
+  }
   function actions(e) {
     const box = node("div", undefined, "library-item-actions");
     box.append(link(e.file));
@@ -68,7 +205,6 @@
       const menu = node("details", undefined, "library-more");
       menu.append(node("summary", "Действия"));
       const content = node("div", undefined, "library-more-content");
-      if (!e.document) content.append(window.ITDReview.sendControl(e.file));
       content.append(
         button(
           "Переименовать / переместить",
@@ -82,28 +218,13 @@
     }
     return box;
   }
-  // A photo opens with all current images from its own stage, regardless of
-  // library search/category filters. Other projects and older versions are excluded.
-  function stageImages(file) {
-    return model
-      .select(
-        model.entries({ ...project, files: scopeFiles ?? project.files }),
-        {
-          category: "result",
-          stage: file.stageId == null ? "unassigned" : String(file.stageId),
-          sort: state().sort,
-        },
-      )
-      .filter((entry) => window.ITDViewer.image(entry.file))
-      .map((entry) => entry.file);
-  }
-  function material(e) {
+  function material(e, stageImages) {
     const file = e.file;
     let card;
     if (window.ITDViewer.image(e.file)) {
       card = window.ITDViewer.thumbnail(
         file,
-        stageImages(file),
+        stageImages,
         { label: `Открыть фото: ${e.title}` },
       );
       if (e.versions.some((version) => version.contentType === "application/pdf"))
@@ -134,27 +255,10 @@
       meta(
         `${e.type} · ${model.size(e.file.size)}${e.file.review ? ` · Версия ${e.file.review.versionNumber}` : ""}`,
       ),
-      badge(e),
+      fileStatus(e),
     );
     if (!e.file.review || e.versions.length > 1) copy.append(meta(e.file.name));
-    if (e.file.review)
-      copy.append(
-        button(
-          e.versions.length > 1
-            ? `Версии · ${e.versions.length} · комментарии и согласование`
-            : "Комментарии и согласование",
-          () => openReview(file),
-          "library-history",
-        ),
-      );
-    if (e.matchFile && e.matchFile.id !== e.file.id)
-      copy.append(
-        button(
-          `Открыть архивную версию ${e.matchFile.review.versionNumber} · ${e.matchFile.name}`,
-          () => openReview(e.matchFile),
-          "library-archive-match",
-        ),
-      );
+    reviewLinks(copy, e);
     copy.append(actions(e));
     card.append(copy);
     return card;
@@ -181,7 +285,9 @@
           .join(" · "),
       ),
       meta(`${e.stage?.title || "Без этапа"} · ${model.size(e.file.size)}`),
+      fileStatus(e),
     );
+    reviewLinks(copy, e);
     const controls = node("div", undefined, "library-document-actions");
     controls.append(
       button("Открыть", () => documentDetail(e), "library-document-open"),
@@ -214,6 +320,7 @@
           : "",
       ],
       ["Этап", e.stage?.title || "Без привязки к этапу"],
+      ["Согласование", reviewStatus(e.file.review)],
       ["Формат", e.type],
       ["Размер", model.size(e.file.size)],
       ["Имя файла", e.file.name],
@@ -232,6 +339,11 @@
         ),
       );
     controls.append(link(e.file));
+    if (e.file.review)
+      controls.append(button("Открыть согласование", () => {
+        closeDocument();
+        return openReview(e.file);
+      }, "library-history"));
     if (h.getUser()?.role === "admin")
       controls.append(
         button(
@@ -257,30 +369,21 @@
       items = model.select(all, s);
     const materials = items.filter((e) => !e.document),
       documents = items.filter((e) => e.document);
-    const imageCount = materials.filter((e) =>
-      window.ITDViewer.image(e.file),
-    ).length;
-    const showAlbum = album && imageCount > 0;
+    preparePublication(items, s);
     const chosenStage = project.stages.find((stage) => String(stage.id) === s.stage);
     const categoryNames = { all: "Файлы", document: "Документы", result: "Материалы" };
-    const sectionName = showAlbum ? "Альбом" : categoryNames[s.category];
+    const sectionName = categoryNames[s.category];
     const stageTitle = chosenStage && `${sectionName} этапа «${chosenStage.title}»`;
-    $("library-album-toggle").hidden = !imageCount;
-    let returnLabel = `К списку файлов · ${items.length}`;
-    if (s.query || s.type) returnLabel = `К результатам поиска · ${items.length}`;
-    else if (s.category === "result")
-      returnLabel = `${chosenStage ? "Все материалы этапа" : "Все материалы без этапа"} · ${items.length}`;
-    $("library-album-toggle").textContent = showAlbum ? returnLabel : `Смотреть альбом · ${imageCount}`;
     $("library-upload").hidden = h.getUser()?.role !== "admin";
-    $("library-title").textContent = stageTitle || (showAlbum ? "Альбом материалов без этапа" : "Файлы проекта");
+    $("library-title").textContent = stageTitle || "Файлы проекта";
     $("library-back").hidden = !chosenStage;
+    $("library-read-error").hidden = !scopeError;
+    $("library-read-error-text").textContent = scopeError;
     const count = $("library-count");
-    if (showAlbum) count.textContent = `Изображений в альбоме · ${imageCount}`;
-    else if (s.stage === "unassigned") count.textContent = `${sectionName} без этапа · ${items.length}`;
+    if (s.stage === "unassigned") count.textContent = `${sectionName} без этапа · ${items.length}`;
     else if (s.category !== "all") count.textContent = `${stageTitle} · ${items.length}`;
     else count.textContent = `Материалов: ${all.filter((e) => !e.document).length} · Документов: ${all.filter((e) => e.document).length}`;
-    $("library-results-count").hidden = showAlbum;
-    $("library-results-count").textContent = showAlbum ? "" :
+    $("library-results-count").textContent =
       `Найдено: ${items.length}${all.some((e) => e.versions.length > 1) ? " · Предыдущие версии — в истории материалов" : ""}`;
     for (const b of document.querySelectorAll("[data-library-category]")) {
       const selected = b.dataset.libraryCategory === s.category;
@@ -297,28 +400,17 @@
     $("library-filters").open ||= !!s.type;
     const list = $("library-content");
     clearMaterialCards();
-    $("library-empty").hidden = items.length > 0;
+    $("library-empty").hidden = !!scopeError || items.length > 0;
     $("library-empty-text").textContent = all.length
       ? "По этим условиям файлы не найдены. Измените поиск или сбросьте фильтры."
       : h.getUser()?.role === "admin"
         ? "Загрузите первые материалы или документы проекта."
         : "Здесь появятся материалы и документы, опубликованные студией.";
     $("library-reset").hidden = !all.length;
-    if (showAlbum) {
-      list.hidden = true;
-      window.ITDGallery.render({
-        ...project,
-        files: materials.map((e) => e.file),
-      }, reviewStatus);
-      $("project-gallery").hidden = false;
-      return;
-    }
-    if (scopeFiles !== null) album = false;
-    list.hidden = false;
-    window.ITDViewer.releaseWithin($("project-gallery"));
-    $("project-gallery").replaceChildren();
-    $("project-gallery").hidden = true;
     if (materials.length) {
+      // Paging uses every current image in this stage, even when the list is filtered.
+      const stageImages = model.select(all, { category: "result", sort: s.sort })
+        .filter((entry) => window.ITDViewer.image(entry.file)).map((entry) => entry.file);
       const section = node("section", undefined, "library-materials");
       section.append(
         node(
@@ -337,7 +429,7 @@
           node("span", String(group.length)),
         );
         const grid = node("div", undefined, "library-grid");
-        grid.append(...group.map((e) => material(e)));
+        grid.append(...group.map((e) => material(e, stageImages)));
         section.append(heading, grid);
       }
       list.append(section);
@@ -354,6 +446,7 @@
       );
       list.append(section);
     }
+    updatePublicationControls();
   }
   function clearMaterialCards() {
     const list = $("library-content");
@@ -373,7 +466,7 @@
           query: "",
           type: "",
         });
-      album = false;
+      publication = null;
       $("library-edit-dialog").close();
       closeDocument();
     }
@@ -381,8 +474,7 @@
       scopeEpoch++;
       scopeFiles = null;
       clearMaterialCards();
-      window.ITDViewer.releaseWithin($("project-gallery"));
-      $("project-gallery").replaceChildren();
+      updatePublicationControls();
       return;
     }
     const s = state();
@@ -425,13 +517,12 @@
   function category(value) {
     if (project) {
       state().category = value;
-      album = false;
       render();
     }
   }
   // Navigate to a precise library scope, discarding any previous manual
   // search/filter selections so that another stage cannot leak into the view.
-  function showScope(categoryValue, stageValue, openAlbum = false) {
+  function showScope(categoryValue, stageValue) {
     if (!project) return;
     const stage = stageValue == null || stageValue === 0 ? "unassigned" : String(stageValue);
     const s = state();
@@ -442,7 +533,6 @@
       query: "",
       type: "",
     });
-    album = !!openAlbum;
     closeDocument();
     loadScope();
   }
@@ -451,6 +541,7 @@
     const epoch = ++scopeEpoch,
       pid = project.id,
       stage = state().stage;
+    scopeError = "";
     $("library-stage").replaceChildren(
       new Option(
         project.stages.find((s) => String(s.id) === stage)?.title ||
@@ -483,8 +574,10 @@
     } catch (error) {
       if (epoch !== scopeEpoch || project?.id !== pid) return;
       scopeFiles = [];
+      scopeError = error instanceof TypeError
+        ? "Не удалось загрузить список файлов. Проверьте подключение и попробуйте ещё раз."
+        : error.message;
       render();
-      h.message(error.message, true);
     }
   }
   function editFile(e) {
@@ -545,9 +638,9 @@
     ])
       $(id).addEventListener(event, () => {
         state()[key] = $(id).value;
-        if (key !== "sort") album = false;
         render();
       });
+    $("library-retry-list").addEventListener("click", () => loadScope());
     $("library-upload").addEventListener("click", () =>
       h.openUpload(
         state().stage && state().stage !== "unassigned"
@@ -556,10 +649,10 @@
         state().category === "document" ? "document" : "result",
       ),
     );
-    $("library-album-toggle").addEventListener("click", () => {
-      album = !album;
-      render();
+    $("library-select-drafts").addEventListener("change", (event) => {
+      if (publication) changeSelection(publication.available, event.target.checked);
     });
+    $("library-publish").addEventListener("click", publishSelected);
     $("library-reset").addEventListener("click", () => {
       Object.assign(state(), { query: "", type: "" });
       render();
@@ -585,6 +678,8 @@
     onTab: (tab) => {
       if (tab === "files") return loadScope(true);
       closeDocument();
+      publication = null;
+      updatePublicationControls();
     },
     reset: () => {
       closeDocument();
@@ -600,7 +695,8 @@
       scopeFiles = null;
       scopeEpoch++;
       $("library-edit-dialog").close();
-      album = false;
+      publication = null;
+      updatePublicationControls();
     },
   };
 })();

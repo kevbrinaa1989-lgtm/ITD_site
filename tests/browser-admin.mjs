@@ -102,6 +102,7 @@ try {
         contentType,
         category: "result",
         stageId: stage.id,
+        review: true,
         data: bytes.toString("base64"),
       },
       status: 201,

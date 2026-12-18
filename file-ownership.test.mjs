@@ -39,7 +39,7 @@ test("project/stage ownership persists through upload, rename, atomic moves, dow
     one = await upload(a, a1.id),
     two = await upload(a, a2.id),
     other = await upload(b, b.stages[0].id);
-  async function ids(p, scope, cookie = f.clients[0].cookie) {
+  async function ids(p, scope, cookie = f.admin) {
     return (
       await f.api(
         `/api/projects/${p.id}/files?stageId=${scope ?? "none"}`,
@@ -51,9 +51,8 @@ test("project/stage ownership persists through upload, rename, atomic moves, dow
   assert.deepEqual(await ids(a, null), [general.id]);
   assert.deepEqual(await ids(a, a1.id), [one.id]);
   assert.deepEqual(await ids(a, a2.id), [two.id]);
-  assert.deepEqual(await ids(b, b.stages[0].id, f.clients[1].cookie), [
-    other.id,
-  ]);
+  assert.deepEqual(await ids(b, b.stages[0].id), [other.id]);
+  assert.deepEqual(await ids(b, b.stages[0].id, f.clients[1].cookie), []);
   await f.api(
     `/api/projects/${a.id}/files?stageId=${b.stages[0].id}`,
     null,
@@ -158,15 +157,14 @@ test("project/stage ownership persists through upload, rename, atomic moves, dow
     db.close();
   }
   await f.restart();
-  const cookie = await f.login(f.clients[0].email);
-  assert.deepEqual(await ids(a, null, cookie), [general.id]);
+  const admin = await f.login("admin@example.test");
+  assert.deepEqual(await ids(a, null, admin), [general.id]);
   const download = await f.request(
     `/api/files/${general.id}/download`,
     null,
-    cookie,
+    admin,
   );
   assert.deepEqual(Buffer.from(await download.arrayBuffer()), pdf[2]);
-  const admin = await f.login("admin@example.test");
   await f.api(
     `/api/projects/${a.id}/files/${two.id}`,
     { expectedStageId: a1.id },
@@ -180,7 +178,7 @@ test("project/stage ownership persists through upload, rename, atomic moves, dow
     admin,
     "DELETE",
   );
-  assert.deepEqual(await ids(a, a2.id, cookie), []);
+  assert.deepEqual(await ids(a, a2.id, admin), []);
   assert.equal(f.rows("SELECT id FROM files WHERE id=?", other.id).length, 1);
 });
 test("a review material moves as one group with unchanged decisions/comments/history and can receive versions at project level", async (t) => {

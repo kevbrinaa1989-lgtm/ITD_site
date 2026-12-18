@@ -168,6 +168,7 @@ try {
           contentType,
           category: contentType.startsWith("image/") ? "result" : "document",
           stageId: stage.id,
+          review: true,
           data: bytes.toString("base64"),
         },
         adminCookie,
@@ -301,6 +302,21 @@ try {
             .map((el) => el.textContent),
         );
       assert.deepEqual(invalid, [], "Viewer controls remain onscreen");
+      const layout = await page.locator(".viewer-header").evaluate(header => {
+        const visible = [...header.querySelectorAll("button, a")].filter(control => control.getBoundingClientRect().width);
+        return {
+          height: header.getBoundingClientRect().height,
+          narrow: innerWidth <= 760,
+          rows: new Set(visible.map(control => Math.round(control.getBoundingClientRect().top))).size,
+          usable: visible.every(control => {
+            const r = control.getBoundingClientRect();
+            return r.width >= 44 && r.height >= 44 && control.getAttribute("aria-label") && control.title;
+          }),
+        };
+      });
+      assert.ok(layout.usable, "Each control has a name, a tooltip and at least a 44px target");
+      assert.equal(layout.rows, layout.narrow ? 2 : 1);
+      assert.ok(layout.height <= (layout.narrow ? 96 : 56), JSON.stringify(layout));
       assert.ok(
         await page.evaluate(
           () => document.documentElement.scrollWidth <= innerWidth + 1,
@@ -368,6 +384,8 @@ try {
       );
       await card.click();
       await initialFit();
+      if (process.env.ITD_SCREENSHOT_DIR && [390, 1440].includes(viewport.width) && file.name === extraFixtures[0][0])
+        await page.screenshot({ path: join(process.env.ITD_SCREENSHOT_DIR, `preview-toolbar-${viewport.width}.png`) });
       if (
         process.env.ITD_SCREENSHOT_DIR &&
         [375, 430].includes(viewport.width) &&
@@ -379,10 +397,7 @@ try {
             `portrait-${viewport.width}.png`,
           ),
         });
-      await page
-        .locator(".viewer-controls button")
-        .filter({ hasText: "Увеличить" })
-        .click();
+      await page.getByRole("button", { name: "Увеличить", exact: true }).click();
       assert.match(await page.locator(".viewer-controls").innerText(), /125%/);
       const downloadPromise = page.waitForEvent("download");
       await page.locator(".viewer-download").click();
@@ -424,7 +439,7 @@ try {
       assert.ok(
         Math.abs(actual.width - expected.width) <= 1 &&
           Math.abs(actual.height - expected.height) <= 1,
-        "Restored image zoom matches actual pixel geometry",
+        `Restored image zoom matches actual pixel geometry: ${JSON.stringify({ actual, expected })}`,
       );
     await increase.click();
     await increase.click();
@@ -607,10 +622,13 @@ try {
       await result.dispose();
     };
     await waitForPdfColor(1, [255, 0, 0, 255]);
+    await controlsOnscreen();
+    assert.equal(await page.locator(".viewer-counter").innerText(), "1 / 2");
     await page
       .getByRole("button", { name: "Следующий →", exact: true })
       .click();
     await waitForPdfColor(2, [0, 0, 255, 255]);
+    assert.equal(await page.locator(".viewer-counter").innerText(), "2 / 2");
     await page.getByRole("button", { name: "Увеличить", exact: true }).click();
     await page.waitForFunction(() =>
       document.querySelector(".viewer-controls").textContent.includes("125%"),

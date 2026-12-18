@@ -3,9 +3,10 @@ export const button = (root, name) =>
 
 export async function menu(page) {
   const details = page.locator(".ac-menu");
-  await details.waitFor();
+  const trigger = details.locator("summary");
+  await trigger.waitFor();
   if (!(await details.evaluate((element) => element.open)))
-    await details.locator("summary").click();
+    await trigger.click();
 }
 export async function action(page, name) {
   await menu(page);
@@ -49,9 +50,9 @@ export async function summary(page) {
 export async function markForRevision(page, text, position = { x: 1, y: 1 }) {
   await button(page, "Нужны правки").click();
   const doc = page.getByRole("dialog");
-  await doc.getByLabel("Текст замечания", { exact: true }).fill(text);
+  await doc.getByLabel("Что нужно изменить?", { exact: true }).fill(text);
   await button(doc, "Поставить отметку на документе").click();
   await page.locator(".ac-sheet").click({ position });
-  await button(doc, "Подготовить и далее").click();
+  await button(doc, "Готово и далее").click();
   await saved(page);
 }

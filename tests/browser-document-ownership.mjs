@@ -1,3 +1,4 @@
+import { openProjectActions } from "./browser-navigation.mjs";
 import { notes } from "./approval-navigation.mjs";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
@@ -6,6 +7,7 @@ import { ownershipFixture } from "./ownership-fixture.mjs";
 import { fixtures } from "./preview-fixtures.mjs";
 import {
   openProject,
+  openUnassignedFiles,
   dismissWelcome,
   closeUpload,
 } from "./browser-navigation.mjs";
@@ -49,14 +51,12 @@ try {
       }
       async function scope(index, category = "document") {
         await closeUpload(page);
-        if (index === null) await page.locator("#tab-files").click();
+        if (index === null) await openUnassignedFiles(page);
         else {
           await page.locator("#tab-overview").click();
-          await page.locator("#project-route .route-step").nth(index).click();
+          await page.locator("#project-route .overview-picker select").selectOption({index:index});
           await page
-            .locator("#project-route .route-links > .panel")
-            .nth(category === "document" ? 1 : 0)
-            .getByRole("button")
+            .locator("#project-route .overview-materials .overview-links button").nth(category === "document" ? 1 : 0)
             .click();
         }
         await page.locator(`[data-library-category="${category}"]`).click();
@@ -76,16 +76,22 @@ try {
           );
         }, ids);
       }
-      async function upload(name, stageId, type = pdf[1], bytes = pdf[2]) {
+      async function upload(name, stageId, type = pdf[1], bytes = pdf[2], initialStage = stageId) {
         await page.locator("#library-upload").click();
-        assert.equal(await page.locator("#upload-stage").isDisabled(), true);
+        assert.equal(await page.locator("#upload-stage").isEnabled(), true);
         assert.equal(
           await page.locator("#upload-stage").inputValue(),
-          String(stageId ?? ""),
+          String(initialStage ?? ""),
         );
         await page
           .locator("#upload-file")
           .setInputFiles({ name, mimeType: type, buffer: bytes });
+        if (stageId !== initialStage) {
+          const title = page.locator('#upload-file-cards [data-document-field="title"]');
+          await title.fill("Выбранный документ");
+          await page.locator("#upload-stage").selectOption(String(stageId ?? ""));
+          assert.equal(await title.inputValue(), "Выбранный документ");
+        }
         const response = page.waitForResponse(
           (r) => r.url().endsWith("/files") && r.request().method() === "POST",
         );
@@ -119,11 +125,25 @@ try {
       }
       await login("admin@example.test");
       await openProject(page, a.id);
+      await page.locator("#project-route .overview-picker select").selectOption({index:1});
+      for (const name of ["Загрузить материал", "Добавить документ"]) {
+        await openProjectActions(page);
+        await page.locator("#project-actions").getByRole("button", { name, exact: true }).click();
+        const stage = page.getByRole("dialog").getByLabel("Этап", { exact: true });
+        assert.equal(await stage.inputValue(), String(s2.id));
+        await stage.selectOption(String(s1.id));
+        await stage.selectOption("");
+        const immediate = page.locator("#upload-for-review");
+        assert.equal(await immediate.isChecked(), false);
+        await immediate.check();
+        await closeUpload(page);
+      }
       await scope(null);
       const general = await upload("Договор-Балтика.pdf", null);
       await visible([general.id]);
-      await scope(0);
-      const one = await upload("Документ-Обмеры.pdf", s1.id);
+      await scope(1);
+      const one = await upload("Документ-Обмеры.pdf", s1.id, pdf[1], pdf[2], s2.id);
+      assert.equal(one.document.title, "Выбранный документ");
       await visible([one.id]);
       await scope(1);
       const two = await upload("Документ-Планировка.pdf", s2.id);
@@ -245,6 +265,12 @@ try {
       await openProject(page, a.id);
       await scope(null);
       await visible([general.id]);
+      for (const file of [general, one]) {
+        assert.equal((await f.request(`/api/files/${file.id}/download`, null, f.clients[0].cookie)).status, 404);
+        await f.api(`/api/approval-center/projects/${a.id}/stages/${file.stageId ?? 0}/publish`, {
+          fileIds: [file.id], confirm: true, operationId: crypto.randomUUID(), expectedClientId: a.clientId,
+        }, f.admin, "POST", 200);
+      }
       await page.locator("#logout-button").click();
       await login(f.clients[0].email);
       await openProject(page, a.id, { client: true });
@@ -263,7 +289,8 @@ try {
       await scope(0);
       await visible([one.id]);
       await scope(1);
-      await visible([two.id]);
+      await visible([]);
+      assert.equal((await f.request(`/api/files/${two.id}/preview`, null, f.clients[0].cookie)).status, 404);
       await shot("client-stage");
       const forbidden = await context.request.get(
         f.base + `/api/projects/${b.id}/files`,
@@ -298,14 +325,17 @@ try {
         { id: other.id, projectId: b.id, stageId: null },
         { id: image.id, projectId: a.id, stageId: s1.id },
       ]);
-      if (width === 1440) {
+      if (width === 1440 || width === 1024) {
+        const category = width === 1024 ? "document" : "result";
+        const requisites = { title: "Смета", kind: "Смета", number: "12", date: "2026-11-20" };
         const reviewFile = await f.api(
           `/api/projects/${a.id}/files`,
           {
             name: "review-plan.pdf",
             contentType: pdf[1],
             data: pdf[2].toString("base64"),
-            category: "result",
+            category,
+            ...(category === "document" ? { document: requisites } : {}),
             stageId: s1.id,
             review: true,
           },
@@ -322,16 +352,21 @@ try {
         await page.reload();
         await dismissWelcome(page);
         await openProject(page, a.id);
-        await scope(0, "result");
-        await row(reviewFile.id).locator(".library-more summary").click();
-        await row(reviewFile.id).locator(".library-edit").click();
+        await scope(0, category);
+        if (category === "document") {
+          await row(reviewFile.id).locator(".library-document-open").click();
+          await page.locator("#library-document-detail .library-edit").click();
+        } else {
+          await row(reviewFile.id).locator(".library-more summary").click();
+          await row(reviewFile.id).locator(".library-edit").click();
+        }
         await page
           .locator('#library-edit-form select[name="stageId"]')
           .selectOption("");
         await page.locator('#library-edit-form button[type="submit"]').click();
         await page.locator("#library-edit-dialog").waitFor({ state: "hidden" });
-        await scope(null, "result");
-        await visible([reviewFile.id]);
+        await scope(null, category);
+        await visible(category === "document" ? [general.id, reviewFile.id] : [reviewFile.id]);
         await row(reviewFile.id).locator(".library-history").click();
         await page
           .locator('.ac-view-heading select[aria-label="Версия"]')
@@ -355,6 +390,11 @@ try {
           })
           .click();
         const versionForm = page.getByRole("dialog").locator("form");
+        if (category === "document") {
+          await f.api(`/api/projects/${a.id}/files/${reviewFile.id}`, {
+            title: "Уточнённая смета", expectedTitle: requisites.title, expectedStageId: null,
+          }, f.admin, "PATCH");
+        }
         await versionForm
           .getByLabel("Что изменено", { exact: true })
           .fill("Новая версия после переноса в файлы проекта");
@@ -369,12 +409,15 @@ try {
             r.request().method() === "POST",
         );
         await versionForm
-          .getByRole("button", { name: "Отправить новую версию", exact: true })
+          .getByRole("button", { name: /^Отправить версию \d+ клиенту · .+$/, exact: true })
           .click();
         const response = await uploaded;
         assert.equal(response.status(), 201);
         const newVersion = await response.json();
         assert.equal(newVersion.stageId, null);
+        assert.equal(newVersion.category, category);
+        if (category === "document")
+          assert.deepEqual(newVersion.document, { ...requisites, title: "Уточнённая смета" });
         assert.equal(
           newVersion.review.materialId,
           reviewFile.review.materialId,

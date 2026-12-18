@@ -179,6 +179,7 @@ test("administrator client and project management preserves access, documents an
             name: "plan.png",
             contentType: type,
             category: "document",
+            review: true,
             stageId: stage.id,
             data: bytes.toString("base64"),
           },
@@ -734,9 +735,8 @@ test("20. legacy client/project migration adds null historical dates without cha
     const detail = await f.json(`${AP}/${project.id}`, { cookie: f.admin });
     assert.equal(detail.project.createdAt, null);
     assert.equal(detail.project.status, "На паузе");
-    const response = await f.request(`/api/files/${file.id}/download`, {
-      cookie: f.clients[0].cookie,
-    });
+    await f.json(`/api/files/${file.id}/download`, { cookie: f.clients[0].cookie }, 404);
+    const response = await f.request(`/api/files/${file.id}/download`, { cookie: f.admin });
     assert.equal(response.status, 200);
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
   } finally {

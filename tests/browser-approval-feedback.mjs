@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ownershipFixture } from "./ownership-fixture.mjs";
 import { drawing, seedApprovalDemo } from "./approval-demo.mjs";
 import { openProject } from "./browser-navigation.mjs";
-import { action, button, markForRevision, queue, summary } from "./approval-navigation.mjs";
+import { action, button, queue, saved, summary } from "./approval-navigation.mjs";
 
 const { chromium } = await import(process.env.ITD_PLAYWRIGHT_MODULE || "playwright");
 const f = await ownershipFixture();
@@ -14,6 +14,7 @@ let browser;
 try {
   const { project, full } = await seedApprovalDemo(f);
   const client = f.clients[0];
+  const sendLabel = "Отправить версию 2 клиенту · " + client.name;
   const path = `/api/approval-center/projects/${project.id}/stages/${full.id}`;
   const state = () => f.api(path, null, client.cookie);
   const original = await state();
@@ -51,15 +52,24 @@ try {
   const author = await enter(false);
   await openMaterial(author, general);
   await button(author, "Нужны правки").click();
-  await author.getByRole("dialog").getByLabel("Текст замечания").fill(plain);
-  await button(author.getByRole("dialog"), "Подготовить и далее").click();
+  await author.getByRole("dialog").getByLabel("Что нужно изменить?").fill(plain);
+  await button(author.getByRole("dialog"), "Готово и далее").click();
   await author.locator(".ac-view-heading h3").getByText(marked.title, {exact:true}).waitFor();
   await author.getByText("Просмотрено 1 из 2", {exact:true}).waitFor();
   await author.getByLabel("Перейти на страницу").selectOption("2");
   await author.getByText("Все страницы просмотрены", {exact:true}).waitFor();
-  await markForRevision(author, remark, {x:475, y:352});
+  const noteFile = {name:"Размер дверного проёма.txt",mimeType:"text/plain",buffer:Buffer.from("1400 мм по исходному обмеру.")};
+  await button(author, "Нужны правки").click();
+  const editor = author.getByRole("dialog");
+  await editor.getByLabel("Что нужно изменить?").fill(remark);
+  await button(editor, "Поставить отметку на документе").click();
+  await author.locator(".ac-sheet").click({position:{x:475,y:352}});
+  await editor.getByLabel("Прикрепить файлы").setInputFiles(noteFile);
+  await editor.getByRole("link").filter({hasText:noteFile.name}).waitFor();
+  await button(editor, "Готово и далее").click();
+  await saved(author);
   await summary(author);
-  await button(author.getByRole("dialog"), "Подтверждаю отправку").click();
+  await button(author.getByRole("dialog"), /^Отправить \d+ решени[еяй]$/).click();
   await author.getByText(/Пакет принят/).waitFor();
   const designer = await enter(true);
   await designer.getByLabel("Показывать").selectOption("notes");
@@ -91,11 +101,33 @@ try {
   await button(designer, "Загрузить исправленную версию").click();
   await versionForm.getByRole("heading", { name: marked.title, exact: true }).waitFor();
   const group = versionForm.getByRole("group", { name: "Отметка 1 · лист 2 · v1" });
+  await versionForm.getByText(project.title + " · " + full.title + " · Получатель — " + client.name,{exact:true}).waitFor();
+  await versionForm.getByText("v1 → v2",{exact:true}).waitFor();
+  await versionForm.getByText("Ещё не отправлено",{exact:true}).waitFor();
+  await versionForm.locator(".ac-version-binding summary").click();
+  await versionForm.locator(".ac-version-binding").getByText(new RegExp(client.email)).waitFor();
+  await versionForm.locator(".ac-version-binding summary").click();
+  const originalAttachments = group.locator(".ac-version-attachments");
+  await originalAttachments.getByText("Исходные вложения · 1",{exact:true}).click();
+  const [download] = await Promise.all([designer.waitForEvent("download"), originalAttachments.getByRole("link").click()]);
+  assert.equal(download.suggestedFilename(),noteFile.name);
+  assert.deepEqual(await readFile(await download.path()),noteFile.buffer);
+  await originalAttachments.locator("summary").click();
   assert.equal(await versionForm.locator("input:checked").count(), 0);
   const newFile = { name: "План перегородок-v2.pdf", mimeType: "application/pdf",
     buffer: Buffer.from(await drawing(marked.title, 2, true), "base64") };
-  await versionForm.getByLabel("Файл новой версии").setInputFiles(newFile);
-  await button(versionForm, "Отправить новую версию").click();
+  const fileInput = versionForm.getByLabel("Файл новой версии");
+  await fileInput.setInputFiles({...newFile, name:"Предварительный файл.pdf"});
+  await versionForm.getByText("Предварительный файл.pdf",{exact:true}).waitFor();
+  await fileInput.focus();
+  const [replacementPicker] = await Promise.all([designer.waitForEvent("filechooser"), fileInput.press("Enter")]);
+  await replacementPicker.setFiles(newFile);
+  await versionForm.getByText("Файл выбран",{exact:true}).waitFor();
+  await versionForm.getByText("Заменить",{exact:true}).waitFor();
+  assert.equal(await versionForm.getByText(newFile.name,{exact:true}).count(),1);
+  assert.equal(await versionForm.getByText("Предварительный файл.pdf",{exact:true}).count(),0);
+  await versionForm.locator(".ac-version-preview canvas").waitFor();
+  await button(versionForm, sendLabel).click();
   assert.equal(await versionForm.locator("form").evaluate(form => form.checkValidity()), false);
   await group.getByRole("radio", { name: "Исправлено", exact:true }).check();
   await group.getByLabel("Что исправлено", { exact:true }).fill("Проём перенесён. Размер указан на листе 2.");
@@ -117,15 +149,38 @@ try {
   await button(phone, "Загрузить исправленную версию").click();
   const mobileForm = phone.getByRole("dialog");
   await mobileForm.getByLabel("Файл новой версии").setInputFiles(newFile);
+  const preview = mobileForm.locator(".ac-version-preview");
+  assert.equal(await preview.evaluate(e => e.open),false);
+  await preview.locator("summary").press("Enter");
+  await preview.locator("canvas").waitFor();
+  await button(preview, "Увеличить масштаб").click();
+  await preview.getByText("125%",{exact:true}).waitFor();
+  await preview.locator("summary").press("Enter");
   await mobileForm.getByRole("radio", { name: "Осталось исправить", exact:true }).check();
-  const explanation = "Нужно согласовать размер с конструктором. Остальные размеры добавлены.";
+  const explanation = "Нужно согласовать размер с конструктором. Остальные размеры добавлены. ".repeat(12).trim();
   await mobileForm.getByLabel("Почему замечание остаётся открытым").fill(explanation);
   await shot(phone, "feedback-version-mobile");
   await phone.setViewportSize({ width:390, height:480 });
-  const send = button(mobileForm, "Отправить новую версию");
+  const send = button(mobileForm, sendLabel);
   const bounds = await send.boundingBox();
   assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 480);
   assert.ok(await mobileForm.locator(".ac-version-fields").evaluate(e => e.scrollHeight > e.clientHeight));
+  const filesUrl = "**/api/projects/" + project.id + "/files";
+  const gate = Promise.withResolvers();
+  await phone.route(filesUrl, async route => {
+    await gate.promise;
+    await route.fulfill({ status: 503, json: { error: "Временная ошибка загрузки версии" } });
+  }, { times: 1 });
+  try {
+    await send.click();
+    await mobileForm.getByText("Отправляем файл…",{exact:true}).waitFor();
+    assert.ok(await send.isDisabled());
+  } finally { gate.resolve(); }
+  await mobileForm.getByText("Временная ошибка загрузки версии", {exact: true}).first().waitFor();
+  assert.equal(await mobileForm.getByLabel("Почему замечание остаётся открытым").inputValue(), explanation);
+  assert.equal(await mobileForm.getByLabel("Файл новой версии").evaluate(input => input.files[0]?.name), newFile.name);
+  assert.equal((await state()).materials.find(m => m.id === marked.id).versions.length, 1);
+  assert.ok(await send.isEnabled());
   await send.click();
   await mobileForm.waitFor({state:"hidden"});
   await phone.getByText(/Версия 2 отправлена клиенту\./).waitFor();
@@ -138,6 +193,7 @@ try {
   assert.deepEqual(report.resolutions, [{noteId:latest.notes[0].id, fixed:false, explanation}]);
   assert.equal(latest.notes[0].status, "open");
   assert.equal(latest.notes[0].versionId, marked.currentVersion.id);
+  assert.equal(latest.notes[0].attachments[0].name,noteFile.name);
 
   // Publish ordinary return decisions, so each card and marker belongs to a real file.
   const comments = [
@@ -175,7 +231,7 @@ try {
   await f.api(path + "/submit", { expectedRevision: filled.revision, operationId: randomUUID(),
     confirm: true, decisionsOnly: true }, client.cookie);
 
-  async function verifyPanel(page, { count, material }, image) {
+  async function verifyPanel(page, { count, material }, image, submit = false) {
     await openMaterial(page, material);
     await button(page, "Открыть замечания").click();
     const rail = page.locator(".ac-rail");
@@ -214,18 +270,55 @@ try {
     await shot(page, image);
     await upload.click();
     await page.getByRole("dialog").getByRole("heading", { name: material.title, exact: true }).waitFor();
-    assert.equal(await page.getByRole("dialog").getByRole("group", { name: /^Отметка \d+ · лист 1 · v1$/ }).count(), count);
-    await button(page.getByRole("dialog"), "Закрыть").click();
-    await button(page, "Закрыть панель").click();
+    const form = page.getByRole("dialog");
+    const answers = form.getByRole("group", { name: /^Отметка \d+ · лист 1 · v1$/ });
+    assert.equal(await answers.count(), count);
+    if (!submit) {
+      await button(form, "Закрыть").click();
+      await button(page, "Закрыть панель").click();
+      return;
+    }
+    const originalNotes = (await state()).materials.find(m => m.id === material.id).notes;
+    await form.getByLabel("Файл новой версии").setInputFiles(newFile);
+    for (let i = 0; i < count; i++) {
+      await answers.nth(i).getByRole("radio", {name: "Исправлено", exact: true}).check();
+      await answers.nth(i).getByRole("textbox").fill("Проверили чертёж. " + comments[i]);
+    }
+    if (count === 10) {
+      for (const [width,height] of [[360,740],[390,844],[430,932],[768,1024],[844,390],[1440,1000],[1568,1000]]) {
+        await page.setViewportSize({width,height});
+        const action = button(form,sendLabel);
+        const bounds = await action.boundingBox();
+        assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.height >= 44 &&
+          bounds.x+bounds.width <= width+1 && bounds.y+bounds.height <= height+1,
+          "Кнопка отправки: "+width+"×"+height+" "+JSON.stringify(bounds));
+        assert.ok(await action.evaluate(b => {
+          const r = b.getBoundingClientRect();
+          return b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+        }));
+      }
+    }
+    await button(form, sendLabel).click();
+    await form.waitFor({state: "hidden"});
+    const updated = (await state()).materials.find(m => m.id === material.id);
+    const version = updated.versions.find(v => v.id === updated.currentVersion.id);
+    const coordinates = rows => rows.map(({id, x, y, page, versionId}) => ({id, x, y, page, versionId}));
+    assert.equal(version.versionNumber, 2);
+    assert.equal(version.status, "pending_approval");
+    assert.deepEqual(coordinates(updated.notes), coordinates(originalNotes));
+    assert.deepEqual(JSON.parse(version.correction).resolutions, originalNotes.map((n,i) => ({
+      noteId:n.id, fixed:true, explanation:"Проверили чертёж. " + comments[i]
+    })));
+    assert.ok(updated.notes.every(n => n.status === "fixed"));
   }
   await designer.setViewportSize({ width: 1568, height: 860 });
   await action(designer, "Обновить данные");
-  for (const example of examples) await verifyPanel(designer, example, "admin-note-list-" + example.count);
   await phone.setViewportSize({ width: 390, height: 844 });
   await action(phone, "Обновить данные");
   await verifyPanel(phone, examples[2], "admin-note-list-10-mobile");
+  for (const example of examples) await verifyPanel(designer, example, "admin-note-list-" + example.count, true);
   assert.deepEqual(errors, []);
-  console.log("PASS", browser.version(), "published text and pins, correction outcome, narrow mobile form, persistent accessible upload for 1/4/10 long notes and mobile scrolling");
+  console.log("PASS", browser.version(), "1/4/10 actual correction reports uploaded, long report and selected file retained on 503 / retry, destination and original note attachment bytes verified, PDF preview, mobile scrolling");
 } finally {
   await browser?.close();
   await f.close();

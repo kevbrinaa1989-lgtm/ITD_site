@@ -63,7 +63,7 @@ test("file previews preserve authorization, security headers and original downlo
       {
         cookie: admin,
         method: "POST",
-        body: { name, contentType, data: bytes.toString("base64"), category },
+        body: { name, contentType, data: bytes.toString("base64"), category, review: true },
       },
       201,
     );

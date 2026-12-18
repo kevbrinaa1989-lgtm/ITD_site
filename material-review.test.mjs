@@ -1164,9 +1164,9 @@ test("42. additive migration leaves old rows files and prior audit history uncha
       cookie: f.clients[0].cookie,
     });
     assert.deepEqual(list.materials, []);
-    const response = await f.request(`/api/files/${file.id}/download`, {
-      cookie: f.clients[0].cookie,
-    });
+    await f.json(`/api/files/${file.id}/download`, { cookie: f.clients[0].cookie }, 404);
+    const response = await f.request(`/api/files/${file.id}/download`, { cookie: f.admin });
+    assert.equal(response.status, 200);
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
   } finally {
     await f.close();

@@ -18,6 +18,7 @@
     "workspace",
     "tasks",
     "management",
+    "project-tasks",
     "recovery",
     "clients",
     "projects",
@@ -32,6 +33,8 @@
   ];
   const projectTabNames = [
     "overview",
+    "project-history",
+    "project-tasks",
     "files",
     "results",
     "review",
@@ -79,7 +82,6 @@
     routeStageId = null;
     document.body.classList.remove("menu-open");
     window.ITDViewer?.invalidate();
-    window.ITDGallery?.reset();
     clearTimeout(messageTimer);
     user = null;
     window.ITDUI?.syncShell(null, null, false, selectTab);
@@ -101,7 +103,9 @@
       $("project-progress").value = 0;
       $("project-progress").setAttribute("aria-label", "Готовность проекта");
     }
-    for (const id of ["overview-stage-preview", "overview-recent-files"])
+    for (const id of ["project-cover","project-route"]) window.ITDApprovalThumbnails.clear($(id));
+    $("project-details").open = false;
+    for (const id of ["overview-stage-preview", "overview-recent-files","project-route","project-cover","project-history-list","project-task-list","project-description","project-actions"])
       $(id)?.replaceChildren();
     document.querySelectorAll("[data-tab-panel]").forEach((el) => {
       el.hidden = true;
@@ -112,7 +116,7 @@
     $("app-view").hidden = true;
     $("user-name").textContent = "";
     $("user-role").textContent = "";
-    for (const id of ["stage-list", "library-content", "project-gallery"])
+    for (const id of ["stage-list", "library-content"])
       $(id).replaceChildren();
     for (const id of ["project-title", "project-client", "project-status"])
       $(id).textContent = "";
@@ -196,7 +200,9 @@
     const project = projects.find((item) => item.id === selectedId);
     let reviewStage;
     if (tab === "review" && project) {
-      if (activeTab === "overview")
+      if (Object.hasOwn(options, "stageId"))
+        reviewStage = options.stageId ?? 0;
+      else if (activeTab === "overview")
         reviewStage = window.ITDProjectState.selectedStage(project.stages, routeStageId)?.id ?? 0;
       else if (activeTab === "files")
         reviewStage = window.ITDLibrary?.stageId();
@@ -205,16 +211,18 @@
     if (tab === "stages") tab = "overview";
     if (tab === "results" || tab === "documents") {
       const category = tab === "documents" ? "document" : "result";
+      options = { ...options, fileCategory: category };
+      if (Object.hasOwn(options,"stageId")) routeStageId = options.stageId ?? 0;
       if (Object.hasOwn(options, "stageId"))
-        window.ITDLibrary?.showScope(category, options.stageId, options.album);
+        window.ITDLibrary?.showScope(category, options.stageId);
       else window.ITDLibrary?.category(category);
       tab = "files";
-    } else if (tab === "files" && options.projectDocuments) {
-      // Top-level "Файлы проекта" shows ALL files without a stage:
-      // general documents and miscellaneous materials, not stage-specific files.
-      // Scoped timeline links use "results"/"documents" above.
-      window.ITDLibrary?.showScope("all", "unassigned");
+    } else if (tab === "files" && project && options.openFileTab) {
+      const scope = activeTab === "files" ? window.ITDLibrary.stageId() :
+        window.ITDProjectState.selectedStage(project.stages, routeStageId)?.id;
+      window.ITDLibrary.showScope("all", scope);
     }
+    if (tab === "files") $("library-unassigned").hidden = !window.ITDLibrary?.stageId();
     const admin = user?.role === "admin";
     const home = admin ? "workspace" : "client-home";
     const hasProject = !!project;
@@ -228,6 +236,16 @@
     activeTab = tab;
     const inProject = projectTabNames.includes(tab) && hasProject;
     if (inProject) projectTabs.set(selectedId, tab);
+    if (inProject && ["overview","files","review","project-history","project-tasks"].includes(tab)) {
+      const currentScope = tab === "files" ? window.ITDLibrary.stageId() : tab === "review" && reviewStage !== undefined ? reviewStage :
+        window.ITDProjectState.selectedStage(project.stages,routeStageId)?.id ?? 0;
+      const hash = "#project=" + project.id + "&stage=" + currentScope + "&section=" + tab +
+        (tab === "files" && options.fileCategory ? "&category=" + options.fileCategory : "");
+      history.replaceState(null,"",hash);
+    } else if (location.hash.startsWith("#project=")) history.replaceState(null,"",location.pathname + location.search);
+    if (tab === "overview" && project) renderProjectOverview(project,admin);
+    if (tab === "project-tasks") loadProjectTasks($("project-task-list"),project.id);
+    if (tab === "project-history") $("project-history-list").replaceChildren(window.ITDUI.historyList(window.ITDUI.historyRows(project)));
     document.querySelectorAll("[data-tab]").forEach((button) => {
       const value = button.dataset.tab;
       button.hidden =
@@ -309,6 +327,13 @@
     activeTab = options.tab || "overview";
     return render(options);
   }
+  window.addEventListener("itd-stage-opened", ({detail}) => {
+    const project = projects.find(p=>p.id === selectedId);
+    if (!project || activeTab !== "review" || detail?.projectId !== project.id) return;
+    if (detail.stageId !== 0 && !project.stages.some(s=>s.id === detail.stageId)) return;
+    routeStageId = detail.stageId;
+    history.replaceState(null,"","#project=" + project.id + "&stage=" + detail.stageId + "&section=review");
+  });
   async function openProjectMaterial(pid, mid, vid, options) {
     await openProject(pid, { tab: "overview" });
     return window.ITDReview.open(mid, vid, undefined, options);
@@ -340,10 +365,9 @@
         return;
       window.ITDUploads.discard(form);
     }
+    if (!form.elements.file.files.length) form.elements.review.checked = false;
     $("library-upload-message").textContent = "";
     form.elements.stageId.value = String(stageId ?? "");
-    form.elements.stageId.disabled = true;
-    form.dataset.scopeStage = String(stageId ?? "");
     form.elements.category.value = category;
     form.elements.category.dispatchEvent(new Event("change"));
     if (!dialog.open) dialog.showModal();
@@ -356,7 +380,7 @@
     link.setAttribute("aria-label", `${label}: ${file.name}`);
     return link;
   }
-  function fileRow(file, project, admin = false) {
+  function fileRow(file, project) {
     const item = node("div", undefined, "file-item");
     const document =
       file.category === "document"
@@ -415,11 +439,6 @@
       );
     item.append(download(file));
     if (file.review) item.append(window.ITDReview.reviewControl(file));
-    if (admin)
-      item.append(
-        deleteFileButton(file, item),
-        window.ITDReview.sendControl(file),
-      );
     return item;
   }
   function deleteFileButton(file, container) {
@@ -518,6 +537,93 @@
     details.append(form);
     return details;
   }
+  async function loadProjectTasks(host, pid, scope) {
+    if (user?.role !== "admin") return;
+    const requestedUser = user;
+    const ticket = String(Number(host.dataset.ticket || 0) + 1);
+    host.dataset.ticket = ticket;
+    host.replaceChildren(node("p","Загрузка задач…","muted"));
+    const valid = () => requestedUser === user && pid === selectedId && host.isConnected && host.dataset.ticket === ticket;
+    try {
+      const result = await api("/api/admin/tasks?projectId=" + pid + "&status=active");
+      if (!valid()) return;
+      const visible = result.tasks.filter(task => scope === undefined || (task.stageId ?? 0) === scope);
+      host.replaceChildren();
+      for (const task of visible.slice(0,scope === undefined ? visible.length : 3)) {
+        const b = projectAction(task.title, () => window.ITDWorkspace.openTask(task.id));
+        b.append(node("small",task.dueDate ? "Срок — " + window.ITDUI.date(task.dueDate) : "Без срока"));
+        host.append(b);
+      }
+      if (!visible.length) host.append(node("p","Открытых задач пока нет.","muted"));
+      if (scope === undefined && window.ITDUI.active(projects.find(p=>p.id === pid))) host.append(projectAction("Создать задачу",()=>window.ITDWorkspace.newTask(pid)));
+    } catch (error) { if (valid()) host.replaceChildren(node("p",error.message,"error")); }
+  }
+  function renderProjectOverview(project, admin) {
+    const host = $("project-route"), requestedUser = user;
+    window.ITDApprovalThumbnails.clear(host);
+    const openFile = (entry, panel) => entry.file.review
+      ? openProjectMaterial(project.id,entry.file.review.materialId,entry.file.review.versionId,{panel})
+      : window.ITDViewer.supported(entry.file)
+        ? window.ITDViewer.control(entry.file,[entry.file],"Открыть файл").click()
+        : selectTab("results",{stageId:entry.file.stageId});
+    async function loadAttention(feature, links, scope) {
+      const valid = () => feature.isConnected && selectedId === project.id && user === requestedUser && activeTab === "overview";
+      try {
+        const data = await api("/api/approval-center/projects/" + project.id + "/stages/" + scope);
+        if (!valid()) return;
+        const latest = data.packages[0];
+        if (latest) links.append(projectAction("Последняя ведомость →", async () => {
+          await selectTab("review",{stageId:scope});
+          if (selectedId === project.id && activeTab === "review") await window.ITDApprovalCenter.showPackage(latest.id);
+        }));
+        if (!admin || !window.ITDUI.active(project)) return;
+        let m = data.materials.find(item => item.currentVersion.file.review.reopenedNoteId ||
+          (item.currentVersion.status === "changes_requested" && !item.canApproveAfterCorrection));
+        let thread;
+        if (!m) {
+          const dashboard = await api("/api/admin/workspace?timeZone=" + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
+          if (!valid()) return;
+          thread = dashboard.attention.find(item => item.projectId === project.id && (item.stageId ?? 0) === scope && item.reasons.includes("unanswered_comment"));
+          if (thread) m = data.materials.find(item => item.id === thread.materialId);
+        }
+        if (!m) return;
+        const v = thread ? m.versions.find(version=>version.id === thread.versionId) : m.currentVersion;
+        if (!v) return;
+        const notes = [...m.notes.filter(n => n.versionId === v.id && ["open","reopened"].includes(n.status)),
+          ...m.returnComments.filter(c=>c.versionId === v.id)];
+        const card = node("section", undefined, "project-action-card");
+        if (!thread) card.dataset.reason = "changes_requested";
+        const copy = node("div");
+        copy.append(node("h2",thread ? "Клиент ждёт ответа" : "Нужны исправления"), node("p",window.ITDUI.materialLabel({title:m.title,file:v.file}) + " · Версия " + v.versionNumber));
+        const returned = m.notes.find(n => n.id === v.file.review.reopenedNoteId);
+        const quote = thread?.lastClientMessage?.body ?? returned?.history.findLast(e => e.type === "reopened")?.body ?? notes[0]?.body;
+        if (quote) copy.append(node("blockquote",quote));
+        const actions = node("div",undefined,"overview-links");
+        actions.append(projectAction(thread ? "Открыть обсуждение" : "Открыть замечания",async () => {
+          const opened = await openProjectMaterial(project.id,m.id,v.id,{panel:"notes"});
+          if (thread && opened) window.ITDReview.openDiscussion();
+        }));
+        if (!thread) actions.append(projectAction("Загрузить исправление",()=>openProjectMaterial(project.id,m.id,v.id,{panel:"revision"})));
+        copy.append(actions);
+        const fileCard = projectAction("", () => openProjectMaterial(project.id,m.id,v.id,{panel:"viewer"}));
+        fileCard.className = "itd-file-card project-action-file";
+        fileCard.setAttribute("aria-label", "Открыть файл: " + v.file.name);
+        fileCard.append(window.ITDUI.fileCardContent(v.file, {
+          preview: window.ITDApprovalThumbnails.mount(v.file,{width:320,height:180}),
+          actionLabel: "Открыть файл",
+        }));
+        card.append(copy,fileCard);
+        feature.replaceChildren(card);
+      } catch (error) {
+        if (valid()) links.append(node("p","Сведения о согласовании недоступны. " + error.message,"error"));
+      }
+    }
+    host.replaceChildren(window.ITDUI.projectOverview(project,{
+      admin, featured: !admin && window.ITDClientWorkspace.projectDecision(project,routeStageId),
+      openStage:showStageOverview, openTab:selectTab, upload:openUpload, openFile,
+      loadTasks:(target, scope)=>loadProjectTasks(target,project.id,scope), loadAttention,
+    },routeStageId));
+  }
   function render(navigation = {}) {
     const admin = user.role === "admin";
     if ($("user-avatar"))
@@ -555,6 +661,7 @@
           : `${project.clientName} · ${project.clientEmail}`;
     $("project-actions").replaceChildren();
     if (admin) {
+      const selectedStage = window.ITDProjectState.selectedStage(project.stages, routeStageId);
       if (project.clientId === null)
         $("project-actions").append(
           projectAction("Назначить клиента", () =>
@@ -567,34 +674,19 @@
           $("add-stage-form").closest("details").open = true;
           $("stage-title").focus();
         }),
-        projectAction("Загрузить материал", () => openUpload()),
-        projectAction("Добавить документ", () => openUpload(null, "document")),
+        projectAction("Загрузить материал", () => openUpload(selectedStage?.id)),
+        projectAction("Добавить документ", () => openUpload(selectedStage?.id, "document")),
         projectAction("Создать задачу", () =>
           window.ITDWorkspace.newTask(project.id),
         ),
       );
     }
     $("project-status").textContent = project.status;
-    window.ITDViewer.releaseWithin($("project-route"));
-    $("project-route").replaceChildren(
-      window.ITDUI.journey(
-        project,
-        {
-          admin,
-          openStage: (id) => {
-            routeStageId = id;
-            render();
-          },
-          openMaterial: (file) =>
-            window.ITDReview.open(
-              file.review.materialId,
-              file.review.versionId,
-            ),
-          openTab: selectTab,
-        },
-        routeStageId,
-      ),
-    );
+    $("project-description").textContent = project.description || "";
+    const cover = $("project-cover");
+    window.ITDApprovalThumbnails.clear(cover);
+    cover.replaceChildren(window.ITDUI.projectCover(project));
+    $("project-details").append($("project-heading").querySelector(".project-heading-progress"));
     const state = window.ITDProjectState.progress(project.stages);
     const completed = state.completed,
       progress = state.percent;
@@ -1179,7 +1271,25 @@
     $("user-name").textContent = user.name;
     $("user-role").textContent =
       user.role === "admin" ? "Администратор" : "Клиент";
+    const deepLink = new URLSearchParams(location.hash.slice(1));
     await refresh();
+    const requestedProject = projects.find(p=>p.id === Number(deepLink.get("project")));
+    if (requestedProject && deepLink.has("stage")) {
+      const scope = Number(deepLink.get("stage"));
+      const target = deepLink.get("section");
+      if (Number.isSafeInteger(scope) && (scope === 0 || requestedProject.stages.some(s=>s.id === scope))
+          && ["overview","files","review","project-history","project-tasks"].includes(target)) {
+        selectedId = requestedProject.id;
+        routeStageId = scope;
+        activeTab = target;
+        if (target === "files") {
+          window.ITDLibrary.setProject(requestedProject);
+          const category = deepLink.get("category");
+          window.ITDLibrary.showScope(["document","result"].includes(category) ? category : "all",scope);
+        }
+        await render({stageId:scope, fileCategory:deepLink.get("category")});
+      } else message("Выбранный раздел или этап больше недоступен.",true);
+    }
     await refreshClients();
     window.ITDReview?.start();
     $("client-guide-trigger").hidden = user.role !== "client";
@@ -1581,9 +1691,7 @@
   window.ITDUploads.register($("upload-file-form"), {
     context: () => ({
       ...window.ITDUploads.contextOf(projects.find((p) => p.id === selectedId)),
-      stageId: $("upload-file-form").dataset.scopeStage
-        ? Number($("upload-file-form").dataset.scopeStage)
-        : null,
+      stageId: Number($("upload-stage").value) || null,
     }),
     receiver: $("upload-recipient"),
   });
@@ -1704,6 +1812,7 @@
     api,
     getUser: () => user,
     selectTab,
+    getProjects: () => projects,
     openProject: (id) => openWorkspaceProject(id, "overview"),
     openMaterial: openProjectMaterial,
     openStage: async (pid, sid) => {
@@ -1726,6 +1835,11 @@
       );
   }
   orientTabs();
+  $("library-unassigned").addEventListener("click", () => {
+    window.ITDLibrary.showScope("all", 0);
+    selectTab("files");
+    $("tab-files").focus();
+  });
   mobileTabs.addEventListener("change", orientTabs);
   document.querySelectorAll("[data-open-tab]").forEach((button) =>
     button.addEventListener("click", () => {
@@ -1736,7 +1850,7 @@
   document.querySelectorAll("[data-tab]").forEach((button) => {
     button.addEventListener("click", () =>
       selectTab(button.dataset.tab, {
-        projectDocuments: button.id === "tab-files",
+        openFileTab: button.id === "tab-files",
       }),
     );
     button.addEventListener("keydown", (event) => {
@@ -1767,7 +1881,7 @@
       event.preventDefault();
       tabs[next].focus();
       selectTab(tabs[next].dataset.tab, {
-        projectDocuments: tabs[next].id === "tab-files",
+        openFileTab: tabs[next].id === "tab-files",
       });
     });
   });
@@ -1849,7 +1963,8 @@
   async function encodeUploadFile(file) {
     if (!(file instanceof File) || !file.size)
       throw new Error("Выберите непустой файл");
-    if (file.size > 10 * 1024 * 1024)
+    const { maxUploadBytes } = await import('/upload-limits.mjs');
+    if (file.size > maxUploadBytes)
       throw new Error("Размер файла не должен превышать 10 МБ");
     const types = {
       pdf: "application/pdf",
@@ -1877,30 +1992,34 @@
   }
   bindForm("upload-file-form", async (values, form) => {
     if (!selectedId) throw new Error("Выберите проект");
-    const uploadUser = user;
-    const uploadStage = form.dataset.scopeStage
-      ? Number(form.dataset.scopeStage)
-      : null;
-    if (values.review && values.category !== "result")
-      throw new Error("Для согласования выберите раздел «Материалы».");
+    const uploadUser = user, uploadProject = selectedId;
+    const uploadStage = Number(values.stageId) || null;
     const result = await window.ITDUploads.send(form, {
       category: values.category,
       ...(values.review ? { review: true } : {}),
       stageId: uploadStage,
     });
-    if (!result || user !== uploadUser) return;
-    await refresh();
+    if (!result || user !== uploadUser || selectedId !== uploadProject) return;
+    let listUpdated = true;
+    try {
+      await refresh();
+    } catch {
+      listUpdated = false;
+    }
+    if (user !== uploadUser || selectedId !== uploadProject) return;
     $("library-upload-dialog").close();
-    selectTab(values.category === "document" ? "documents" : "results", {
-      stageId: uploadStage,
-    });
+    if (listUpdated)
+      selectTab(values.category === "document" ? "documents" : "results", { stageId: uploadStage });
     const count = result.count || 1;
-    message(count === 1 ? "Файл загружен" : `Загружено файлов: ${count}`);
+    const receipt = count === 1 ? "Файл загружен" : `Загружено файлов: ${count}`;
+    message(receipt + (values.review ? ". Отправлено клиенту на согласование." : ". До отправки файлы видны только студии.")
+      + (listUpdated ? "" : " Чтобы обновить список, нажмите «Обновить»."));
   });
   let refreshOnWindowReturn = false;
   function refreshOpenPanel() {
     if (!refreshOnWindowReturn || document.hidden || document.querySelector("dialog[open]")) return;
     refreshOnWindowReturn = false;
+    if (activeTab === "workspace" && user?.role === "admin") window.ITDWorkspace?.onTab("workspace");
     if (activeTab === "files") window.ITDLibrary?.onTab("files");
     if (activeTab === "review" && user?.role === "admin")
       window.ITDApprovalCenter?.onTab("review").catch((e) => message(e.message, true));

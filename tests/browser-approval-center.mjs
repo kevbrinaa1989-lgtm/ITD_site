@@ -152,7 +152,7 @@ try {
   await summary(page);
   await page
     .getByRole("dialog")
-    .getByRole("button", { name: "Подтверждаю отправку", exact: true })
+    .getByRole("button", { name: /^Отправить \d+ решени[еяй]$/, exact: true })
     .click();
   await page.getByText(/Пакет принят. Ведомость/).waitFor();
   state = await f.api(
@@ -245,7 +245,7 @@ try {
   });
   await a
     .getByRole("dialog")
-    .getByRole("button", { name: "Отправить новую версию", exact: true })
+    .getByRole("button", { name: /^Отправить версию \d+ клиенту · .+$/, exact: true })
     .click();
   await a
     .getByText(/Версия 2 отправлена клиенту\./)
@@ -268,6 +268,18 @@ try {
       fullPage: true,
       caret: "initial",
     });
+  const divider = a.getByLabel("Разделитель «Было / Стало»", { exact: true });
+  await divider.fill("100");
+  await a.setViewportSize({ width: 390, height: 844 });
+  await divider.waitFor({state:"hidden"});
+  const currentImage = a.locator(".ac-compare-side").last().locator("img");
+  await currentImage.waitFor();
+  assert.ok(await currentImage.evaluate(image => {
+    const area = image.getBoundingClientRect();
+    return document.elementFromPoint(area.x + area.width / 2, area.y + area.height / 2) === image;
+  }), "После поворота экрана вкладка «Стало» показывает всё изображение");
+  await a.setViewportSize({ width: 1440, height: 1000 });
+  await divider.waitFor();
   await adminContext.close();
   console.log(
     "PASS",

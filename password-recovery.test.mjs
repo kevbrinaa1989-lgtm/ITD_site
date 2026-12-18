@@ -518,6 +518,7 @@ test("approved links survive normal restart but restore revokes them while prese
           name: "contract.txt",
           contentType: "text/plain",
           category: "document",
+          review: true,
           data: document.toString("base64"),
         },
       },

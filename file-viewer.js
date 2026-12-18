@@ -22,6 +22,30 @@
     b.addEventListener("click", action);
     return b;
   };
+  function icon(control, path) {
+    const label = control.textContent;
+    control.setAttribute("aria-label", label);
+    control.title = label;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const shape = document.createElementNS(svg.namespaceURI, "path");
+    shape.setAttribute("d", path);
+    svg.append(shape);
+    control.replaceChildren(svg);
+    return control;
+  }
+  function controlGroup(label, className, ...controls) {
+    const group = el("div", undefined, className);
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", label);
+    group.append(...controls);
+    return group;
+  }
+  function reportStatus(message, ready = false) {
+    status.textContent = message;
+    status.classList.toggle("is-ready", ready);
+  }
   const viewport = el("div", undefined, "viewer-viewport"),
     content = el("div", undefined, "viewer-content"),
     stage = el("div", undefined, "viewer-stage");
@@ -96,9 +120,12 @@
     plus = button("Увеличить", () => setZoom(zoom + 0.25));
   const download = el("a", "Скачать оригинал");
   download.className = "viewer-download";
-  toolbar.append(title, button("Закрыть", close));
+  toolbar.append(title, icon(button("Закрыть", close), "M6 6l12 12M18 6 6 18"));
+  const header = el("header", undefined, "viewer-header");
   const controls = el("div", undefined, "viewer-controls");
-  const discuss = button("Комментарий к версии", async () => {
+  const counter = el("span", undefined, "viewer-counter");
+  counter.setAttribute("aria-hidden", "true");
+  const discuss = button("Открыть обсуждение этой версии", async () => {
     const file = current;
     close();
     try {
@@ -110,9 +137,16 @@
     }
   });
   discuss.hidden = true;
-  controls.append(prev, next, minus, reset, plus, download, discuss);
-  stage.append(viewport, prevPhoto, nextPhoto);
-  dialog.append(toolbar, controls, status, stage);
+  const navigation = controlGroup("Навигация", "viewer-pages",
+    icon(prev, "m14 5-7 7 7 7"), counter, icon(next, "m10 5 7 7-7 7"));
+  controls.append(navigation,
+    controlGroup("Масштаб", "viewer-zoom", icon(minus, "M5 12h14"), reset, icon(plus, "M5 12h14M12 5v14")),
+    controlGroup("Действия с файлом", "viewer-file-actions",
+      icon(download, "M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"),
+      icon(discuss, "M4 4h16v12h-9l-6 5v-5H4z")));
+  header.append(toolbar, controls);
+  stage.append(viewport, prevPhoto, nextPhoto, status);
+  dialog.append(header, stage);
   document.body.append(dialog);
   dialog.addEventListener("cancel", (event) => {
     event.preventDefault();
@@ -224,17 +258,25 @@
     nextPhoto.disabled = next.disabled;
     minus.disabled = zoom <= 0.5;
     plus.disabled = zoom >= 4;
-    reset.textContent = `Сбросить масштаб (${Math.round(zoom * 100)}%)`;
+    reset.textContent = Math.round(zoom * 100) + "%";
+    reset.title = `Сбросить масштаб (${reset.textContent})`;
+    reset.setAttribute("aria-label", reset.title);
+    const isPdf = current?.contentType === "application/pdf";
+    const position = isPdf ? page : index + 1;
+    const total = isPdf ? pages : collection.length;
+    counter.textContent = isPdf && !pdf ? "…" : `${position} / ${total}`;
+    navigation.setAttribute("aria-label", isPdf ? "Страницы документа" : "Изображения");
+    counter.title = isPdf && !pdf ? "Загрузка документа" :
+      `${isPdf ? "Страница" : "Изображение"} ${position} из ${total}`;
   }
   function showError(e) {
     if (e.name === "AbortError" || e.name === "RenderingCancelledException")
       return;
-    status.textContent =
-      e.message || "Не удалось открыть материал. Скачайте оригинал.";
+    reportStatus(e.message || "Не удалось открыть материал. Скачайте оригинал.");
   }
   async function renderPdf() {
     const token = ++generation;
-    status.textContent = "Подготовка страницы…";
+    reportStatus("Подготовка страницы…");
     renderTask?.cancel();
     try {
       const p = await pdf.getPage(page);
@@ -263,7 +305,7 @@
       await renderTask.promise;
       if (token !== generation || !dialog.open) return;
       reportRendered();
-      status.textContent = `Страница ${page} из ${pages}`;
+      reportStatus(`Страница ${page} из ${pages}`, true);
       update();
     } catch (e) {
       if (token === generation) showError(e);
@@ -272,18 +314,21 @@
   function setZoom(value) {
     zoom = Math.min(4, Math.max(0.5, value));
     if (image(current)) imageZoom.set(current.id, zoom);
+    update();
     if (pdf) renderPdf();
     else if (source) {
       const style = getComputedStyle(viewport);
+      // Scrollbars from the previous zoom level do not change the photo's fit size.
+      const box = viewport.getBoundingClientRect();
       const width = Math.max(
         1,
-        viewport.clientWidth -
+        box.width - parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth) -
           parseFloat(style.paddingLeft) -
           parseFloat(style.paddingRight),
       );
       const height = Math.max(
         1,
-        viewport.clientHeight -
+        box.height - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth) -
           parseFloat(style.paddingTop) -
           parseFloat(style.paddingBottom),
       );
@@ -294,7 +339,6 @@
       );
       source.width = Math.max(1, Math.floor(source.naturalWidth * fit * zoom));
     }
-    update();
   }
   function navigate(delta) {
     if (pdf) {
@@ -315,9 +359,9 @@
     controller = new AbortController();
     discuss.hidden = !file.review || !discussCallback;
     title.textContent = file.name;
-    title.title = image(file) ? file.name : "";
+    title.title = file.name;
     if (image(file)) viewport.scrollTo(0, 0);
-    status.textContent = "Загрузка материала…";
+    reportStatus("Загрузка материала…");
     download.href = `/api/files/${file.id}/download`;
     download.download = file.name;
     update();
@@ -348,15 +392,14 @@
         img.onload = () => {
           if (token !== generation || !dialog.open || current !== file) return;
           source = img;
+          reportStatus(`Изображение ${index + 1} из ${collection.length}`, true);
           setZoom(zoom);
           img.hidden = false;
           reportRendered();
-          status.textContent = `Изображение ${index + 1} из ${collection.length}`;
         };
         img.onerror = () => {
           if (token === generation)
-            status.textContent =
-              "Изображение повреждено или не поддерживается. Скачайте оригинал.";
+            reportStatus("Изображение повреждено или не поддерживается. Скачайте оригинал.");
         };
         img.src = url;
         content.append(img);
@@ -396,10 +439,10 @@
     if (!dialog.open) dialog.showModal();
     load(file);
   }
-  function control(file, files, label = "Открыть") {
-    const b = button(label, () => open(file, files, b));
+  function control(file, files, label) {
+    const b = button(label ?? "Открыть", () => open(file, files, b));
     b.className = "file-preview";
-    b.setAttribute("aria-label", `Открыть материал: ${file.name}`);
+    b.setAttribute("aria-label", `${label || "Открыть материал"}: ${file.name}`);
     return b;
   }
   const pendingThumbs = new Map();

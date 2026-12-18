@@ -143,9 +143,9 @@ test("unassigned projects create exactly selected ordered stages and remain priv
       "GET",
     );
   }
-  const intent = (
-    await f.req(`/api/projects/${p.id}/upload-intents`, {stageId:detail.stages[0].id}, f.admin, 201)
-  ).value;
+  const issue = async () => (
+    await f.req(`/api/projects/${p.id}/upload-intents`, { stageId: detail.stages[0].id }, f.admin, 201)
+  ).value.uploadIntent;
   const bytes = fixtures.find((row) => row[1] === "application/pdf")[2];
   const upload = {
     name: "plan.pdf",
@@ -153,13 +153,17 @@ test("unassigned projects create exactly selected ordered stages and remain priv
     data: bytes.toString("base64"),
     category: "result",
     stageId: detail.stages[0].id,
-    review: true,
-    uploadIntent: intent.uploadIntent,
+    review: false,
+    uploadIntent: await issue(),
   };
+  await f.req(`/api/projects/${p.id}/files`, { ...upload, review: true, uploadIntent: await issue() }, f.admin, 409);
   const file = (
     await f.req(`/api/projects/${p.id}/files`, upload, f.admin, 201)
   ).value;
-  assert.ok(file.review);
+  assert.equal(file.review, undefined);
+  const publishPath = `/api/approval-center/projects/${p.id}/stages/${upload.stageId}/publish`;
+  const batch = { fileIds: [file.id], operationId: "publish-after-assignment", confirm: true };
+  await f.req(publishPath, batch, f.admin, 409);
   const dashboard = (
     await f.req("/api/admin/workspace", undefined, f.admin, 200, "GET")
   ).value;
@@ -188,7 +192,10 @@ test("unassigned projects create exactly selected ordered stages and remain priv
   );
   const own = (await f.req("/api/projects", undefined, f.a.cookie, 200, "GET"))
     .value.projects;
-  assert.ok(own.some((x) => x.id === p.id));
+  assert.deepEqual(own.find((x) => x.id === p.id).files, []);
+  await f.req(publishPath, { ...batch, expectedClientId: f.a.value.user.id }, f.admin);
+  const scoped = await f.req(`/api/projects/${p.id}/files?stageId=${upload.stageId}`, undefined, f.a.cookie, 200, "GET");
+  assert.deepEqual(scoped.value.files.map((row) => row.id), [file.id]);
   assert.equal(
     (await f.req("/api/projects", undefined, f.b.cookie, 200, "GET")).value
       .projects.length,

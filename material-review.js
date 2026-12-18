@@ -131,10 +131,10 @@
     window.ITDUI.materialLabel({
       title: material.title,
       file: {
-        ...(material.versions?.[0]?.file || material.currentVersion.file),
-        review: { materialId: material.id },
+        ...material.currentVersion.file,
+        review: { ...material.currentVersion.file.review, materialId: material.id },
       },
-      stage: project?.stages.find((s) => s.id === material.stageId),
+      originalName: material.versions?.[0]?.file.name,
     });
   const drafts = new Map();
   let sheet = null;
@@ -691,7 +691,7 @@
         form.dataset.uploading = "true";
         try {
           const result = await window.ITDUploads.send(form, {
-            category: "result",
+            category: material.currentVersion.file.category,
             stageId: material.stageId,
             materialId: material.id,
             expectedVersionId: material.currentVersion.id,
@@ -778,22 +778,6 @@
           async () => { if (await openFile(file)) openDiscussion(); },
         )
       : document.createDocumentFragment();
-  }
-  function sendControl(file) {
-    if (file.review || !admin() || file.category !== "result")
-      return document.createDocumentFragment();
-    return button("На согласование", async () => {
-      if (
-        !window.confirm(
-          `Отправить файл «${file.name}» на согласование клиенту?`,
-        )
-      )
-        return;
-      const generation = epoch,
-        pid = project.id;
-      await h.api(`/api/files/${file.id}/review`, "POST", { confirm: true });
-      if (valid(generation, pid)) await h.refresh();
-    });
   }
   async function loadNotifications() {
     if (!h.getUser()) return;
@@ -932,7 +916,6 @@
     onTab,
     open,
     reviewControl,
-    sendControl,
     openDiscussion,
   };
 })();

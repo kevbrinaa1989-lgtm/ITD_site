@@ -68,8 +68,8 @@ try {
   }
   const heading = (page, m) => page.locator(".ac-title").getByRole("heading", { name: m.title.replace(/\.pdf$/i, ""), exact: true });
   const list = page => page.locator(".ac-rail .ac-notes");
-  const field = page => page.getByRole("dialog").getByLabel("Текст замечания", { exact: true });
-  const saveAndNext = "Сохранить правки и далее";
+  const field = page => page.getByRole("dialog").getByLabel("Что нужно изменить?", { exact: true });
+  const saveAndNext = "Готово и далее";
   const general = "Проверить размеры после обмеров.", first = "Сместить перегородку у окна.";
   const second = "Указать ширину ниши.", edited = "Указать чистовую ширину ниши.";
   const desktop = await enter();
@@ -170,9 +170,9 @@ try {
   await button(footer, saveAndNext).tap();
   await button(phone, "Перейти к сводке").tap();
   const summary = phone.getByRole("dialog");
-  await summary.getByText(/2 на доработку/).waitFor();
+  await summary.getByText("К согласованию · 0 На доработку · 2", { exact: true }).waitFor();
   assert.equal((await state()).packages.length, 1);
-  await button(summary, "Подтверждаю отправку").tap();
+  await button(summary, /^Отправить \d+ решени[еяй]$/).tap();
   await phone.getByText(/Пакет принят/).waitFor();
   const sent = await state(stage.id, f.admin);
   const delivered = sent.materials.find(m => m.id === plan.id);
@@ -257,9 +257,37 @@ try {
   await decision.getByText(sameText, { exact: true }).waitFor();
   await decision.getByText("Отметка 1 · стр. 1 · " + sameText, { exact: true }).waitFor();
   assert.equal((await state()).materials.find(m => m.id === ceiling.id).currentVersion.status, "pending_approval");
-  await button(form, "Подтверждаю отправку").click();
+  // The reader can change its position after the server accepts the packet, while the project is refreshing.
+  const projectUrl = f.base + "/api/projects", submitUrl = f.base + route(stage.id) + "/submit";
+  const releaseRefresh = Promise.withResolvers();
+  let submissions = 0, draftConflicts = 0;
+  review.on("request", request => {
+    if (request.method() === "POST" && request.url() === submitUrl) submissions++;
+  });
+  review.on("response", response => {
+    if (response.url().endsWith("/draft") && response.status() === 409) draftConflicts++;
+  });
+  await review.route(projectUrl, async request => {
+    const response = await request.fetch();
+    await releaseRefresh.promise;
+    await request.fulfill({ response });
+  }, { times: 1 });
+  try {
+    const [receipt] = await Promise.all([
+      review.waitForResponse(submitUrl),
+      review.waitForRequest(projectUrl),
+      button(form, /^Отправить \d+ решени[еяй]$/).click(),
+    ]);
+    assert.equal(receipt.status(), 200);
+    await button(review, "Увеличить масштаб").click();
+  } finally {
+    releaseRefresh.resolve();
+  }
   await review.getByText(/Пакет принят/).waitFor();
   await ceilingRow.getByText("Согласовано", { exact: true }).waitFor();
+  await saved(review);
+  assert.equal(submissions, 1);
+  assert.equal(draftConflicts, 0);
   await ceilingRow.locator(".ac-material-open").click();
   await button(review.locator(".ac-view-heading"), "Замечания · 2").click();
   const published = list(review).locator("article").filter({ hasText: sameText });

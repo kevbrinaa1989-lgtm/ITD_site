@@ -4,13 +4,14 @@ import { join } from "node:path";
 import { ownershipFixture } from "./ownership-fixture.mjs";
 import { fixtures } from "./preview-fixtures.mjs";
 import { confirmFixtureReview } from "./approval-fixture.mjs";
-import { dismissWelcome, leaveApproval, openGlobal, openProject } from "./browser-navigation.mjs";
+import { dismissWelcome, leaveApproval, openGlobal, openProject, openUnassignedFiles } from "./browser-navigation.mjs";
 
 export async function checkFirstUse(browser) {
   const f = await ownershipFixture();
   const client = f.clients[0], project = f.projects[0], [previous, current] = project.stages;
   const errors = [], contexts = [];
   const projectTitle = "Дом для большой семьи у Финского залива с мастерской, гостевой террасой и зимним садом";
+  const stageDescription = "Проверяем итоговые обмеры перед приёмкой этапа.";
   const scope = `/api/approval-center/projects/${project.id}/stages/${current.id}`;
   const state = () => f.api(scope, null, client.cookie);
   const [, contentType, bytes] = fixtures.find(([, type]) => type === "image/jpeg");
@@ -33,10 +34,11 @@ export async function checkFirstUse(browser) {
     await dismissWelcome(page);
     return page;
   }
-  async function openCurrent(page, admin) {
+  async function openCurrent(page, admin, choose = false) {
     await openProject(page, project.id, { client: !admin });
-    const selected = page.locator('#project-route .route-step[aria-pressed="true"]');
-    assert.ok((await selected.innerText()).includes(current.title));
+    const selected = page.locator('#project-route .overview-picker select');
+    if (choose) await selected.selectOption(String(current.id));
+    assert.equal(await selected.inputValue(),String(current.id));
     const loaded = page.waitForResponse(response =>
       response.request().method() === "GET" && response.url() === f.base + scope);
     await page.locator("#tab-review").click();
@@ -56,8 +58,8 @@ export async function checkFirstUse(browser) {
     const message = page.getByText("В этом разделе ещё нет материалов для согласования.", { exact: true });
     await message.waitFor();
     await leaveApproval(page);
-    await page.locator("#tab-files").click();
-    assert.equal(await page.locator("#library-stage").inputValue(), "unassigned");
+    await openUnassignedFiles(page);
+    assert.equal(await page.locator("#library-stage").inputValue(),"unassigned");
     const endpoint = `**/api/approval-center/projects/${project.id}/stages/0`;
     const release = Promise.withResolvers();
     await page.route(endpoint, async route => {
@@ -80,7 +82,50 @@ export async function checkFirstUse(browser) {
     assert.equal(await page.locator(".ac-stage select").inputValue(), "0");
     await leaveApproval(page);
     await page.locator("#tab-overview").click();
-    await page.locator("#project-route .route-step").filter({ hasText: current.title }).click();
+    await page.getByRole("combobox",{name:"Сменить этап"}).selectOption(String(current.id));
+    assert.equal(await page.locator("#project-route .overview-stage-details").count(), 0,
+      "A stage without a description or deadline needs no file footer, even when staff have drafts");
+  }
+  async function checkStageAcceptanceLink(page, route, acceptedFile, admin = false) {
+    if (await route.locator(".overview-board").count()) {
+      await route.getByRole("combobox",{name:"Сменить этап"}).selectOption(String(previous.id));
+      assert.equal(await route.locator(".overview-stage-title h2").innerText(),previous.title);
+      await route.locator(".overview-stage-details summary").click();
+      assert.ok((await route.locator(".overview-stage-details").innerText()).includes(stageDescription));
+      assert.match(await route.locator(".overview-stage-details").innerText(),/30 ноября|30\.11/);
+      assert.ok((await route.locator(".overview-materials h2").innerText()).endsWith(admin ? "3" : "1"));
+      if (!admin) assert.doesNotMatch(await route.innerText(),/черновик/iu);
+      await route.getByRole("button",{name:/^Согласования этапа/}).click();
+      await page.locator(`.ac-material[data-material-id="${acceptedFile.review.materialId}"]`).waitFor({state:"attached"});
+      assert.equal(await page.locator(".ac-stage select").inputValue(),String(previous.id));
+      await leaveApproval(page);
+      await page.locator("#tab-overview").click();
+      await page.getByRole("combobox",{name:"Сменить этап"}).selectOption(String(current.id));
+      return;
+    }
+    const step = route.locator(".route-step").filter({ hasText: previous.title });
+    await step.click();
+    assert.equal(await step.getAttribute("data-workflow-current"), "false");
+    assert.match(await step.innerText(), /На согласовании/iu);
+    const card = route.locator(".route-feature");
+    assert.equal(await card.locator(".route-stage-heading h2").innerText(), previous.title);
+    const copy = await card.innerText();
+    assert.doesNotMatch(copy, /Ваш проект|Решений не требуется|Открыть материал/iu);
+    assert.ok(!copy.includes(acceptedFile.name), "A reviewed file cannot become the title of this stage");
+    assert.ok(copy.includes(stageDescription));
+    assert.match(copy, /30 ноября|30\.11/);
+    const materials = card.getByRole("button", { name: "Открыть: Материалы этапа" });
+    const documents = card.getByRole("button", { name: "Открыть: Документы этапа" });
+    assert.equal(await materials.locator("small").innerText(), admin ? "Все форматы · 3 · Черновиков 2" : "Все форматы · 1");
+    assert.equal(await documents.locator("small").innerText(), admin ? "Документов · 1 · Черновиков 1" : "Документов · 0");
+    if (!admin) assert.doesNotMatch(copy, /черновик/iu);
+    await card.getByRole("button", { name: /^Согласования этапа/ }).click();
+    await page.locator(`.ac-material[data-material-id="${acceptedFile.review.materialId}"]`).waitFor({ state: "attached" });
+    assert.equal(await page.locator(".ac-stage select").inputValue(), String(previous.id));
+    assert.equal(await page.locator(".ac-stage-name").innerText(), previous.title);
+    await leaveApproval(page);
+    await page.locator("#tab-overview").click();
+    await page.getByRole("combobox",{name:"Сменить этап"}).selectOption(String(current.id));
   }
   async function checkOrder(page, admin, ids, titles, files) {
     const fresh = await openCurrent(page, admin);
@@ -93,22 +138,20 @@ export async function checkFirstUse(browser) {
       titles.map((title, index) => `${index + 1}. ${title}`));
     await leaveApproval(page);
     const route = page.locator("#project-route");
-    assert.ok((await route.locator('.route-step[aria-pressed="true"]').innerText()).includes(current.title));
-    await route.getByRole("button", { name: "Открыть: Альбом этапа", exact: true }).click();
-    const thumbnails = page.locator(".album-thumbnail button");
-    await thumbnails.nth(2).waitFor();
-    assert.equal(await thumbnails.count(), ids.length);
-    for (const [index, title] of titles.entries()) {
-      await thumbnails.nth(index).click();
-      assert.equal(await page.locator(".album-bottom h3").innerText(), title);
-      assert.equal(await page.locator(".album-filename").innerText(), files[index].name);
-    }
-    await page.locator("#library-album-toggle").click();
+    assert.equal(await route.getByRole("combobox",{name:"Сменить этап"}).inputValue(),String(current.id));
+    await route.getByRole("button", { name: /^Все материалы/ }).click();
     const cards = page.locator(".library-material");
     await cards.nth(2).waitFor();
     assert.deepEqual(await cards.locator("h3").allTextContents(), titles);
     assert.deepEqual(await cards.evaluateAll(items => items.map(item => Number(item.dataset.fileId))),
       files.map(file => file.id));
+    await cards.first().locator(".gallery-open").click();
+    const viewer = page.locator("dialog.file-viewer");
+    for (const [index, file] of files.entries()) {
+      if (index) await viewer.getByRole("button", { name: "Следующее фото", exact: true }).click();
+      await viewer.getByRole("heading", { name: file.name, exact: true }).waitFor();
+    }
+    await viewer.getByRole("button", { name: "Закрыть", exact: true }).click();
   }
   async function checkStageSwitches(page, ids, previousMaterialId) {
     const picker = page.locator(".ac-stage select");
@@ -135,7 +178,7 @@ export async function checkFirstUse(browser) {
     } finally { await library.resume(); }
     assert.equal(await picker.inputValue(), String(previous.id));
 
-    await openCurrent(page, false);
+    await openCurrent(page, false, true);
     const row = id => page.locator(`.ac-material[data-material-id="${id}"] .ac-material-open`);
     await row(ids[0]).click();
     await page.locator(".ac-save[data-state=saved]").waitFor();
@@ -143,7 +186,7 @@ export async function checkFirstUse(browser) {
     const draft = await pause(scope + "/draft");
     await page.getByRole("button", { name: "Нужны правки", exact: true }).click();
     const dialog = page.getByRole("dialog");
-    await dialog.getByLabel("Текст замечания").fill(text);
+    await dialog.getByLabel("Что нужно изменить?").fill(text);
     await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
     await draft.started;
     try {
@@ -171,10 +214,10 @@ export async function checkFirstUse(browser) {
   }
   try {
     await f.api("/api/admin/projects/" + project.id, { title: projectTitle }, f.admin, "PATCH");
-    await f.api("/api/projects", { title: "Проект мастерской", clientId: client.id, stageTemplates: ["measurements"] },
+    const workshop = await f.api("/api/projects", { title: "Проект мастерской", clientId: client.id, stageTemplates: ["measurements"] },
       f.admin, "POST", 201);
     const empty = await login(390);
-    await empty.getByText("Сейчас от вас не требуется решений.", { exact: true }).waitFor();
+    await empty.locator("#client-home-panel").getByText("Сейчас нет материалов, ожидающих вашего решения.", { exact: true }).waitFor();
     assert.equal(await empty.locator(".client-next-decision").count(), 0);
 
     // An older, published material deliberately belongs to a different stage.
@@ -183,6 +226,18 @@ export async function checkFirstUse(browser) {
     await f.api(`/api/material-versions/${previousFile.review.versionId}/decision`, {
       decision: "approved", confirm: true, expectedRevision: previousFile.review.revision,
     }, client.cookie);
+    for (const name of ["Рабочий обмер кухни.jpg", "Рабочий обмер балкона.jpg"]) {
+      await upload(name, {stageId: previous.id});
+    }
+    const [, pdfType, pdf] = fixtures.find(([, type]) => type === "application/pdf");
+    await upload("Расчёт обмеров.pdf", {
+      stageId: previous.id, category: "document", contentType: pdfType, data: pdf.toString("base64"),
+      document: { title: "Расчёт обмеров", kind: "Смета" },
+    });
+    const awaitingAcceptance = await f.api(`/api/stages/${previous.id}`, {
+      description: stageDescription, plannedEndDate: "2026-11-30",
+    }, f.admin, "PATCH");
+    assert.equal(awaitingAcceptance.status, "pending_approval");
     await f.api("/api/stages/" + current.id, { status: "in_progress" }, f.admin, "PATCH");
     const files = [];
     for (const name of ["План кухни.jpg", "План спальни.jpg", "План кухни.jpg"]) files.push(await upload(name));
@@ -192,13 +247,12 @@ export async function checkFirstUse(browser) {
     await openCurrent(staff, true);
     await staff.getByRole("button", { name: "Направить материалы на согласование", exact: true }).click();
     const dialog = staff.getByRole("dialog");
-    // Identical filenames are possible; distinguish those two checkboxes using the file list returned to the form.
-    const available = (await f.api(`/api/projects/${project.id}/files?stageId=${current.id}&category=result`, null, f.admin)).files;
+    // Select two identically named files by their actual file IDs.
     for (const index of [2, 0, 1])
-      await dialog.getByRole("checkbox").nth(available.findIndex(file => file.id === files[index].id)).check();
+      await dialog.locator(`input[type="checkbox"][value="${files[index].id}"]`).check();
     await dialog.getByRole("button", { name: "Подтверждаю отправку выбранных", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
-    await staff.getByText("Пакет отправлен клиенту одним уведомлением.", { exact: true }).waitFor();
+    await staff.getByText("Файлы отправлены клиенту на согласование.", { exact: true }).waitFor();
     const initial = await state();
     const materials = files.map(file => initial.materials.find(m => m.currentVersion.file.id === file.id));
     const ids = materials.map(material => material.id);
@@ -207,9 +261,39 @@ export async function checkFirstUse(browser) {
     const db = new DatabaseSync(join(f.dataDir, "itd.sqlite"));
     try { db.prepare("UPDATE review_materials SET title=? WHERE id=?").run(titles[2], ids[2]); }
     finally { db.close(); }
+    // The studio can be working on the next stage while the client accepts the previous one.
+    await f.api(`/api/stages/${current.id}`, {status: "in_progress"}, f.admin, "PATCH");
+    for (const view of [customer, empty]) {
+      await openProject(view, project.id, { client: true });
+      await openGlobal(view, "client-home");
+      await checkStageAcceptanceLink(view, view.locator("#client-home-panel .project-journey"), previousFile);
+      await openProject(view, workshop.id, { client: true });
+      assert.equal(await view.locator("#project-route .client-next-decision").count(), 0);
+      await openProject(view, projectTitle, { client: true });
+      await checkStageAcceptanceLink(view, view.locator("#project-route"), previousFile);
+      const banner = view.locator("#project-route .client-next-decision");
+      await banner.waitFor();
+      assert.equal(await banner.locator("h2").innerText(), titles[0]);
+      assert.equal(await view.locator("#project-route").getByRole("button", { name: /Посмотреть и решить/ }).count(), 1);
+      assert.equal(await banner.locator(".client-decision-context").innerText(), current.title + " · Версия 1");
+      if (process.env.ITD_SCREENSHOT_DIR) {
+        await view.evaluate(() => document.fonts.ready);
+        await view.waitForFunction(() => !document.querySelector("#status-message").textContent);
+        await view.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+        await view.screenshot({ path: join(process.env.ITD_SCREENSHOT_DIR, `project-decision-${view.viewportSize().width}.png`) });
+      }
+      await banner.getByRole("button", { name: "Посмотреть и решить" }).click();
+      await view.locator(`.ac-material[data-material-id="${ids[0]}"] .ac-material-open[aria-current="true"]`).waitFor({ state: "attached" });
+      assert.equal(await view.locator(".ac-view-heading h3").innerText(), titles[0]);
+      await leaveApproval(view);
+    }
+    assert.deepEqual((await state()).draft.entries, [], "Opening the project decision does not decide for the client");
     await checkOrder(customer, false, ids, titles, files);
     await checkStageSwitches(customer, ids, previousFile.review.materialId);
+    await openProject(staff, project.id);
+    await checkStageAcceptanceLink(staff, staff.locator("#project-route"), previousFile, true);
     await checkOrder(staff, true, ids, titles, files);
+    assert.equal(await staff.locator("#project-route .client-next-decision").count(), 0);
 
     const remark = "Перенесите светильник ближе к столу.";
     const explanation = "Светильник перенесён на ось стола.";
@@ -276,6 +360,24 @@ export async function checkFirstUse(browser) {
     const report = mobile.locator(".ac-correction-report");
     await report.locator("summary").click();
     await report.getByText(explanation, { exact: true }).waitFor();
+    const unassigned = await f.api(`/api/projects/${workshop.id}/files`, {
+      name: "Цвет мастерской.jpg", data: bytes.toString("base64"), contentType, category: "result", review: true,
+    }, f.admin, "POST", 201);
+    await openProject(mobile, workshop.id, { client: true });
+    const workshopBanner = mobile.locator("#project-route .client-next-decision");
+    await workshopBanner.getByRole("heading", { name: "Цвет мастерской" }).waitFor();
+    assert.equal(await workshopBanner.locator(".client-decision-context").innerText(), "Без этапа · Версия 1");
+    await workshopBanner.getByRole("button", { name: "Посмотреть и решить" }).click();
+    await mobile.locator(`.ac-material[data-material-id="${unassigned.review.materialId}"] .ac-material-open[aria-current="true"]`).waitFor({ state: "attached" });
+    assert.equal(await mobile.locator(".ac-stage-name").innerText(), "Без этапа");
+    await upload("Обмер балкона.jpg", { stageId: previous.id, review: true });
+    await openProject(mobile, project.id, { client: true });
+    const route = mobile.locator("#project-route"), featured = route.locator(".client-next-decision");
+    for (const [stage, name] of [[previous, "Обмер балкона"], [current, titles[0]]]) {
+      await route.getByRole("combobox",{name:"Сменить этап"}).selectOption(String(stage.id));
+      assert.equal(await featured.locator("h2").innerText(), name);
+      assert.ok((await featured.locator(".client-decision-context").innerText()).startsWith(stage.title + " · "));
+    }
     assert.deepEqual(errors, []);
     console.log("First use: selected stage and unassigned for both roles, A/B/C order before and after renamed v2, mobile first action and historical remarks PASS");
   } finally {
