@@ -1,3 +1,5 @@
+import { openProjectActions } from "./browser-navigation.mjs";
+import { confirmFixtureReview } from "./approval-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,9 +8,15 @@ import { randomBytes } from "node:crypto";
 import { createApp } from "../server.mjs";
 import { fixtures } from "./preview-fixtures.mjs";
 import { prepareFixtureUpload } from "./upload-fixture.mjs";
+import { checkFirstUse } from "./browser-first-use.mjs";
+import { checkFilePublication } from "./browser-file-publication.mjs";
+import { notes } from "./approval-navigation.mjs";
 import {
   openProject,
+  openUnassignedFiles,
+  openGlobal,
   dismissWelcome,
+  leaveApproval,
   openFiles,
 } from "./browser-navigation.mjs";
 const { chromium } = await import(
@@ -111,19 +119,22 @@ try {
       contentType: type,
       data: data.toString("base64"),
       category: "result",
+      review: !before,
       ...extra,
     });
     raw.set(f.id, data);
     return f;
   }
+  const photoIds = [];
   for (let i = 0; i < 3; i++) {
     const selectedPhoto = photos[i % photos.length];
-    await upload(
+    const photoFile = await upload(
       `render_${i}.${selectedPhoto[1] === "image/webp" ? "webp" : "jpg"}`,
       selectedPhoto[1],
       selectedPhoto[2],
       { stageId: stages[3].id },
     );
+    photoIds.push(String(photoFile.id));
   }
   const old = await upload("ARCHIVE_PLAN_V1.pdf", pdf[1], pdf[2], {
     stageId: stages[1].id,
@@ -145,6 +156,10 @@ try {
     review: true,
   });
   const d = await api(`/api/materials/${approved.review.materialId}`);
+  await confirmFixtureReview(
+    (path, body) => api(path, body, "POST", clientCookie),
+    approved.review.versionId,
+  );
   await api(
     `/api/material-versions/${approved.review.versionId}/decision`,
     {
@@ -170,7 +185,7 @@ try {
       },
     },
   );
-  // A general material without stage must be visible from the top project tab.
+  // This project-level material must appear only in the separate unassigned scope.
   const unassignedPhoto = await upload(
     "unassigned-reference.jpg",
     jpg[1],
@@ -208,6 +223,10 @@ try {
     executablePath: process.env.ITD_CHROMIUM || "/usr/bin/chromium",
     args: ["--no-sandbox"],
   });
+  if (!before) {
+    await checkFilePublication(browser, shots);
+    await checkFirstUse(browser);
+  }
   const reports = [];
   for (const width of [360, 390, 768, 1024, 1440]) {
     const context = await browser.newContext({
@@ -261,10 +280,57 @@ try {
         });
     }
     await signIn("client@example.test");
+    if (!before && (width === 360 || width === 1440)) {
+      const home = page.locator("#client-home-panel");
+      await home.locator(".route-step").nth(3).click();
+      assert.equal(await home.getByRole("button", { name: "Открыть: Альбом этапа", exact: true }).count(), 0);
+      await home.getByRole("button", { name: "Открыть: Материалы этапа", exact: true }).click();
+      await page.locator("#panel-files").waitFor({ state: "visible" });
+      assert.equal(await page.locator("#library-stage").inputValue(), String(stages[3].id));
+      const photos = page.locator(".library-material");
+      await photos.nth(2).waitFor();
+      assert.deepEqual(await photos.evaluateAll(cards => cards.map(c => c.dataset.fileId)), photoIds);
+      assert.match(await photos.first().locator(".gallery-open img").getAttribute("alt"), /render_0/);
+      await page.locator("#library-back").click();
+      assert.equal(await page.locator("#project-route .overview-picker select").inputValue(), String(stages[3].id));
+      await page.getByRole("tab", {name:"Файлы",exact:true}).click();
+      assert.equal(await page.locator("#library-stage").inputValue(), String(stages[3].id));
+      assert.equal(await page.locator(`[data-file-id="${unassignedPhoto.id}"]`).count(), 0);
+      await page.getByRole("button", {name:"Файлы без этапа →",exact:true}).click();
+      await page.locator(`[data-file-id="${unassignedPhoto.id}"]`).waitFor();
+      assert.equal(await page.locator(`[data-file-id="${photoIds[0]}"]`).count(), 0);
+      await page.locator("#tab-overview").click();
+      await page.locator("#tab-review").click();
+      await page.locator(".ac-material").nth(2).waitFor({ state: "attached" });
+      assert.equal(await page.locator(".ac-stage select").inputValue(), String(stages[3].id));
+      await openGlobal(page, "client-home");
+      await home.locator(".route-step").nth(1).click();
+      await home.getByRole("button", { name: "Открыть: Документы этапа", exact: true }).click();
+      await page.locator("#panel-files").waitFor({ state: "visible" });
+      assert.equal(await page.locator("#library-stage").inputValue(), String(stages[1].id));
+      assert.equal(await page.locator('[data-library-category="document"]').getAttribute("aria-pressed"), "true");
+      assert.equal(await page.locator("[data-library-key]").count(), 1);
+      assert.equal(await page.locator(`[data-file-id="${contract.id}"]`).count(), 0);
+      await page.locator("#tab-review").click();
+      await page.locator(".ac-view-heading").waitFor();
+      assert.equal(await page.locator(".ac-stage select").inputValue(), String(stages[1].id));
+      assert.equal(await page.locator(".ac-material").count(), 2);
+      await leaveApproval(page);
+      assert.equal(await page.locator("#project-route .overview-picker select").inputValue(), String(stages[1].id));
+      await page.locator("#project-route .overview-links").getByRole("button",{name:/^Все материалы/}).click();
+      await page.locator(`.library-material[data-file-id="${current.id}"] .library-history`).click();
+      await notes(page);
+      await page.getByRole("button", {name:"Закрыть панель",exact:true}).click();
+      await page.getByRole("button", {name:"← Файлы этапа",exact:true}).click();
+      await page.locator(`.library-material[data-file-id="${current.id}"] .gallery-open img`).waitFor();
+      assert.equal(await page.locator(".library-material").count(), 1);
+      assert.equal(await page.locator("#library-stage").inputValue(), String(stages[1].id));
+    }
     await openProject(page, project.id, { client: true });
-    await page.locator(before ? "#tab-results" : "#tab-files").click();
+    if (before) await page.locator("#tab-results").click();
+    else await openUnassignedFiles(page);
     if (!before) {
-      // The top navigation remains visible and shows ALL unassigned files,
+      // The separate project scope shows ALL unassigned files,
       // including both documents and non-document materials.
       for (const tab of ["tab-overview", "tab-files", "tab-review"])
         assert.equal(await page.locator("#" + tab).isVisible(), true);
@@ -302,11 +368,9 @@ try {
       // Clicking the stage-02 Documents shortcut must show ONLY stage-02
       // documents (not the contract, not another stage's photos).
       await page.locator("#tab-overview").click();
-      await page.locator("#project-route .route-step").nth(1).click();
+      await page.locator("#project-route .overview-picker select").selectOption({index:1});
       await page
-        .locator("#project-route .route-links > .panel")
-        .nth(1)
-        .getByRole("button")
+        .locator("#project-route .overview-materials .overview-links button").nth(1)
         .click();
       assert.equal(
         await page
@@ -332,24 +396,21 @@ try {
       );
       // Switching stages discards the previous stage-specific document filter.
       await page.locator("#tab-overview").click();
-      await page.locator("#project-route .route-step").nth(0).click();
+      await page.locator("#project-route .overview-picker select").selectOption({index:0});
       await page
-        .locator("#project-route .route-links > .panel")
-        .nth(1)
-        .getByRole("button")
+        .locator("#project-route .overview-materials .overview-links button").nth(1)
         .click();
       assert.equal(
         await page.locator("#library-stage").inputValue(),
         String(stages[0].id),
       );
       assert.equal(await page.locator("[data-library-key]").count(), 0);
-      // "Альбом проекта" likewise scopes photographic materials to the stage.
+      // The stage shortcut opens all materials, without splitting off images.
       await page.locator("#tab-overview").click();
-      await page.locator("#project-route .route-step").nth(3).click();
+      await page.locator("#project-route .overview-picker select").selectOption({index:3});
       await page
-        .locator("#project-route .route-links > .panel")
-        .nth(0)
-        .getByRole("button")
+        .locator("#project-route")
+        .getByRole("button", { name: /^Все материалы/ })
         .click();
       assert.equal(
         await page.locator("#library-stage").inputValue(),
@@ -361,9 +422,14 @@ try {
           .getAttribute("aria-pressed"),
         "true",
       );
-      assert.equal(await page.locator("[data-library-key]").count(), 3);
-      // The global nav must not inherit the stage-04 filter.
-      await page.locator("#tab-files").click();
+      await page.locator("#library-content .gallery-open img").nth(2).waitFor({ state: "attached" });
+      assert.equal(await page.locator("#library-sort").inputValue(), "oldest");
+      const visibleOrder = () => page.locator("#library-content .library-material").evaluateAll(
+        nodes => nodes.map(el => el.dataset.fileId));
+      assert.deepEqual(await visibleOrder(), photoIds);
+      await page.locator("#library-sort").selectOption("newest");
+      assert.deepEqual(await visibleOrder(), [...photoIds].reverse());
+      await openUnassignedFiles(page);
       assert.equal(
         await page.locator("#library-stage").inputValue(),
         "unassigned",
@@ -512,7 +578,8 @@ try {
         /SCAN_000013492/,
       );
       await shot("document-detail");
-      await page.locator("#library-document-detail .file-preview").click();
+      await page.locator("#library-document-detail")
+        .getByRole("button", { name: /^Предпросмотр.*SCAN_000013492/ }).click();
       await page.locator(".viewer-content canvas").waitFor();
       await page.locator(".file-viewer .viewer-toolbar button").click();
       await page.locator("#library-document-close").click();
@@ -520,14 +587,20 @@ try {
       await openFiles(page, "all", { stageIndex: 1 });
       await page.locator("#library-search").fill("ARCHIVE_PLAN_V1");
       assert.equal(await page.locator("[data-library-key]").count(), 1);
-      await page.locator(".library-material .gallery-open").click();
+      await page.locator(".library-material .library-history").click();
+      await page.waitForFunction(
+        (id) => document.querySelector('.ac-view-heading select[aria-label="Версия"]')?.value === String(id),
+        current.review.versionId,
+      );
+      await page.locator(".review-library-back").click();
+      await page.getByRole("button", { name: "Открыть архивную версию 1 · " + old.name, exact: true }).click();
       await page.waitForFunction(
         (id) =>
-          document.querySelector("#review-version-select")?.value ===
-          String(id),
+          document.querySelector('.ac-view-heading select[aria-label="Версия"]')
+            ?.value === String(id),
         old.review.versionId,
       );
-      assert.equal(await page.locator(".review-decision-actions").count(), 0);
+      assert.equal(await page.locator(".ac-decisions").count(), 0);
       await page.locator(".review-library-back").click();
       assert.equal(
         await page.locator("#library-search").inputValue(),
@@ -555,6 +628,19 @@ try {
     await page.locator("#logout-button").click();
     await signIn("studio@example.test");
     await openProject(page, project.id);
+    if (!before && width === 1440) {
+      await page.locator("#project-route .overview-picker select").selectOption({index:1});
+      await page.locator("#project-route .overview-links").getByRole("button",{name:/^Документы этапа/}).click();
+      assert.equal(await page.locator("#library-stage").inputValue(), String(stages[1].id));
+      await page.locator("#library-content").getByText("Смета отделочных материалов и оборудования").waitFor();
+      await page.locator("#library-back").click();
+      assert.equal(await page.locator("#project-route .overview-picker select").inputValue(), String(stages[1].id));
+      await page.locator("#tab-review").click();
+      await page.locator(".ac-view-heading").waitFor();
+      assert.equal(await page.locator(".ac-stage select").inputValue(), String(stages[1].id));
+      await leaveApproval(page);
+    }
+    await openProjectActions(page);
     await page
       .locator("#project-actions")
       .getByRole("button", { name: "Добавить документ", exact: true })
@@ -576,6 +662,7 @@ try {
     await shot("admin-upload");
     if (!before) {
       await page.locator("#library-upload-close").click();
+      await openProjectActions(page);
       await page
         .locator("#project-actions")
         .getByRole("button", { name: "Добавить документ", exact: true })

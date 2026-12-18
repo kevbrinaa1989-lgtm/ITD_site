@@ -245,9 +245,8 @@ test("client and administrator workflows preserve authorization and data", async
           { method: "DELETE", cookie: clients[0].cookie, body: {} },
           403,
         );
-        const download = await request(`/api/files/${file.id}/download`, {
-          cookie: clients[0].cookie,
-        });
+        await json(`/api/files/${file.id}/download`, { cookie: clients[0].cookie }, 404);
+        const download = await request(`/api/files/${file.id}/download`, { cookie: admin });
         assert.equal(download.status, 200);
         assert.equal(await download.text(), "private result");
         await json(
@@ -374,15 +373,16 @@ test("client and administrator workflows preserve authorization and data", async
         const cookie = await login(clients[0].email);
         const { projects } = await json("/api/projects", { cookie });
         assert.equal(projects[0].id, project1);
+        assert.deepEqual(projects[0].files, []);
+        const freshAdmin = await login(options.adminEmail);
         assert.equal(
           await (
-            await request(`/api/files/${file.id}/download`, { cookie })
+            await request(`/api/files/${file.id}/download`, { cookie: freshAdmin })
           ).text(),
           "private result",
         );
         await json("/api/logout", { method: "POST", cookie, body: {} });
         await json("/api/me", { cookie }, 401);
-        const freshAdmin = await login(options.adminEmail);
         await json(`/api/files/${file.id}`, {
           method: "DELETE",
           cookie: freshAdmin,

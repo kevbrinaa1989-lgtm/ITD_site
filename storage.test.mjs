@@ -73,7 +73,7 @@ test("pinned storage survives process restarts and restores complete verified ba
     const {user}=await json(server,"/api/register",{method:"POST",body:{name:"Temporary client",email:clientEmail,password}},201);
     const project=await json(server,"/api/projects",{method:"POST",cookie:admin,body:{title:"Persistent project",clientId:user.id}},201);
     const stage=await json(server,`/api/projects/${project.id}/stages`,{method:"POST",cookie:admin,body:{title:"Approved design",status:"completed",description:"Keep this description"}},201);
-    const file=await json(server,`/api/projects/${project.id}/files`,{method:"POST",cookie:admin,body:{name:"contract.txt",contentType:"text/plain",category:"document",stageId:stage.id,data:document.toString("base64")}},201);
+    const file=await json(server,`/api/projects/${project.id}/files`,{method:"POST",cookie:admin,body:{name:"contract.txt",contentType:"text/plain",category:"document",stageId:stage.id,review:true,data:document.toString("base64")}},201);
     const session=await login(server,clientEmail,password);
     await server.stop();server=null;
     const beforeBind={database:await readFile(join(dataDir,"itd.sqlite")),files:await fingerprint(join(dataDir,"files"))};
@@ -93,7 +93,7 @@ test("pinned storage survives process restarts and restores complete verified ba
         const current=await json(server,"/api/me",{cookie:session});assert.equal(current.user.id,user.id);
         const {projects}=await json(server,"/api/projects",{cookie});
         assert.equal(projects.length,1);assert.equal(projects[0].title,"Persistent project");
-        assert.deepEqual(projects[0].stages,[{id:stage.id,title:"Approved design",status:"completed",description:"Keep this description",startDate:null,plannedEndDate:null}]);
+        assert.deepEqual(projects[0].stages,[{id:stage.id,title:"Approved design",status:"pending_approval",description:"Keep this description",startDate:null,plannedEndDate:null}]);
         assert.equal(projects[0].files[0].category,"document");assert.equal(projects[0].files[0].stageId,stage.id);
         const response=await request(server,`/api/files/${file.id}/download`,{cookie});assert.equal(response.status,200);assert.deepEqual(Buffer.from(await response.arrayBuffer()),document);
         await login(server,adminEmail,password);
@@ -141,7 +141,7 @@ test("pinned storage survives process restarts and restores complete verified ba
       const absent=join(root,"unavailable-drive"),brokenSettings=join(root,"broken-settings.json");await writeFile(brokenSettings,JSON.stringify({version:1,dataDir:absent}));assert.throws(()=>openConfiguredData({settingsFile:brokenSettings}));await assert.rejects(startServer({storageOptions:{settingsFile:brokenSettings}}));await assert.rejects(readdir(absent),{code:"ENOENT"});
     });
     await t.test("restore refuses destinations inside its source directly and through symlinks",async()=>{
-      const before=await fingerprint(snapshot);const link=join(root,"backup-files-link");await symlink(join(snapshot,"files"),link,"dir");
+      const before=await fingerprint(snapshot);const link=join(root,"backup-files-link");await symlink(join(snapshot,"files"),link,process.platform==="win32"?"junction":"dir");
       for(const destination of [join(snapshot,"nested-restore"),join(snapshot,"files","nested-restore"),join(link,"nested-restore")]){
         assert.throws(()=>restoreBackup(snapshot,destination),/вне.*папк/);assert.deepEqual(await fingerprint(snapshot),before);await assert.rejects(readdir(destination),{code:"ENOENT"});
       }
@@ -168,7 +168,7 @@ test("pinned storage survives process restarts and restores complete verified ba
     });
     await t.test("backups cannot be written inside data through direct or symlink destinations",async()=>{
       await assert.rejects(backupData({settingsFile,destination:join(dataDir,"backups")}),/вне.*папк/);
-      const link=join(root,"data-link");await symlink(dataDir,link,"dir");await assert.rejects(backupData({settingsFile,destination:join(link,"backups")}),/вне.*папк/);
+      const link=join(root,"data-link");await symlink(dataDir,link,process.platform==="win32"?"junction":"dir");await assert.rejects(backupData({settingsFile,destination:join(link,"backups")}),/вне.*папк/);
     });
   } finally {if(server)await server.stop();await rm(root,{recursive:true,force:true});}
 });

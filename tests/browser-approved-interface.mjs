@@ -1,3 +1,4 @@
+import { openProjectActions } from "./browser-navigation.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -168,6 +169,7 @@ try {
       "Unassigned project is not exposed to client",
     );
     await openProject(admin, unassigned.id);
+    await openProjectActions(admin);
     await admin
       .locator("#project-actions")
       .getByRole("button", { name: "Назначить клиента", exact: true })
@@ -206,6 +208,7 @@ try {
       ),
     );
     await closeUpload(admin);
+    await openProjectActions(admin);
     await admin
       .locator("#project-actions")
       .getByRole("button", { name: "Создать задачу", exact: true })

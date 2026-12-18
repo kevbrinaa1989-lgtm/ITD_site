@@ -1,3 +1,4 @@
+import { confirmFixtureReview } from "./tests/approval-fixture.mjs";
 import { prepareFixtureUpload } from "./tests/upload-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -354,22 +355,33 @@ test("admin working center uses actual actionable material threads, tasks, dates
         assert.equal(d.counts.unviewedPending, 1);
         assert.equal(d.counts.unansweredThreads, 1);
         assert.equal(d.attention[0].versionId, v1.id);
+        assert.equal(d.attention[0].lastClientMessage.body, "Ещё один вопрос");
         assert.equal(d.waiting[0].versionId, v2.id);
       },
     );
     await t.test(
-      "11. an explicit old-version reply resolves the old thread and approval removes current waiting",
+      "11. approval removes current waiting but an old-version question still needs a reply",
       async () => {
-        await f.mutate(
-          `/api/material-versions/${v1.id}/comments`,
-          { text: "Уточнение предыдущей версии" },
-          "POST",
+        await confirmFixtureReview(
+          (path, body) =>
+            f.json(path, { cookie: owner.cookie, method: "POST", body }),
+          v2.id,
         );
         await f.json(`/api/material-versions/${v2.id}/decision`, {
           cookie: owner.cookie,
           method: "POST",
           body: { decision: "approved", confirm: true, expectedRevision: 0 },
         });
+        const approved = await dashboard();
+        assert.deepEqual(approved.waiting, []);
+        assert.equal(approved.counts.unansweredThreads, 1);
+        assert.equal(approved.attention[0].versionId, v1.id);
+        assert.equal(approved.attention[0].lastClientMessage.body, "Ещё один вопрос");
+        await f.mutate(
+          `/api/material-versions/${v1.id}/comments`,
+          { text: "Уточнение предыдущей версии" },
+          "POST",
+        );
         const d = await dashboard();
         assert.equal(d.counts.unansweredThreads, 0);
         assert.equal(d.waiting.length, 0);

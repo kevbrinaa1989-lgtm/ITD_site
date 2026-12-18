@@ -80,7 +80,7 @@ export function initAdminManagement({ db, now = Date.now }) {
   const projectsSelect = `SELECT p.id,p.title,p.description,p.clientId,p.status,p.createdAt,p.archivedFrom,u.name AS clientName,u.email AS clientEmail,
     (SELECT count(*) FROM stages s WHERE s.projectId=p.id) AS stageCount,
     (SELECT count(*) FROM stages s WHERE s.projectId=p.id AND s.status='completed') AS completedStageCount FROM projects p LEFT JOIN users u ON u.id=p.clientId`;
-  const project = (row) =>
+  const project = (row, user) =>
     row && {
       ...row,
       createdAt: iso(row.createdAt),
@@ -92,7 +92,7 @@ export function initAdminManagement({ db, now = Date.now }) {
         "SELECT id,title,status,description,startDate,plannedEndDate FROM stages WHERE projectId=? ORDER BY id",
         row.id,
       ),
-      files: projectFiles(db, row.id),
+      files: projectFiles(db, row.id, user),
     };
   function history(where, args, clientId) {
     const events = all(
@@ -159,7 +159,7 @@ export function initAdminManagement({ db, now = Date.now }) {
           " ORDER BY p.id DESC",
         ...(user.role === "admin" ? [] : [user.id]),
       );
-      json(res, 200, { projects: rows.map(project) });
+      json(res, 200, { projects: rows.map((row) => project(row, user)) });
       return true;
     }
     if (user.role !== "admin") fail(403, "Нет доступа");
@@ -250,7 +250,7 @@ export function initAdminManagement({ db, now = Date.now }) {
               (v ?? "").toLocaleLowerCase("ru").includes(q),
             ),
           )
-          .map(project),
+          .map((row) => project(row, user)),
       });
       return true;
     }
@@ -265,7 +265,7 @@ export function initAdminManagement({ db, now = Date.now }) {
           projects: all(
             projectsSelect + " WHERE p.clientId=? ORDER BY p.id DESC",
             id,
-          ).map(project),
+          ).map((row) => project(row, user)),
           events: history(
             "(e.clientId=? OR e.relatedClientId=?)",
             [id, id],
@@ -354,7 +354,7 @@ export function initAdminManagement({ db, now = Date.now }) {
       if (!p) fail(404, "Проект не найден");
       if (!match[2] && method === "GET") {
         json(res, 200, {
-          project: project(p),
+          project: project(p, user),
           events: history("e.projectId=?", [id]),
         });
         return true;
@@ -416,7 +416,7 @@ export function initAdminManagement({ db, now = Date.now }) {
           }
         });
         json(res, 200, {
-          project: project(get(projectsSelect + " WHERE p.id=?", id)),
+          project: project(get(projectsSelect + " WHERE p.id=?", id), user),
         });
         return true;
       }
@@ -478,7 +478,7 @@ export function initAdminManagement({ db, now = Date.now }) {
           }
         });
         json(res, 200, {
-          project: project(get(projectsSelect + " WHERE p.id=?", id)),
+          project: project(get(projectsSelect + " WHERE p.id=?", id), user),
         });
         return true;
       }

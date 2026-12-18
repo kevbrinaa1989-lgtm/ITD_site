@@ -2,21 +2,24 @@
 <html lang="ru">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="robots" content="noindex,nofollow" />
     <title>Личный кабинет — ITD Studio</title>
     <link rel="stylesheet" href="/assets/fonts/fonts.css" />
     <link rel="stylesheet" href="/cabinet.css" />
     <link rel="stylesheet" href="/cabinet-route.css" />
     <link rel="stylesheet" href="/file-library.css" />
+    <link rel="stylesheet" href="/approval-center.css" />
     <script src="/project-state.js" defer></script>
     <script src="/cabinet-ui.js" defer></script>
     <script src="/project-files.js" defer></script>
     <script src="/file-library.js" defer></script>
     <script src="/file-viewer.js" defer></script>
-    <script src="/project-gallery.js" defer></script>
     <script src="/admin-management.js" defer></script>
     <script src="/material-preview.js" defer></script>
+    <script src="/approval-viewer.js" defer></script>
+    <script src="/approval-thumbnails.js" defer></script>
+    <script src="/approval-center.js" defer></script>
     <script src="/material-review.js" defer></script>
     <script src="/admin-workspace.js" defer></script>
     <script src="/upload-context.js" defer></script>
@@ -215,7 +218,7 @@
               data-tab="workspace"
               hidden
             >
-              <span aria-hidden="true">◫</span>Главная</button
+              <span data-icon="home"></span>Главная</button
             ><button
               id="tab-projects"
               type="button"
@@ -225,7 +228,7 @@
               data-tab="projects"
               hidden
             >
-              <span aria-hidden="true">▦</span>Проекты</button
+              <span data-icon="projects"></span>Проекты</button
             ><button
               id="tab-clients"
               type="button"
@@ -235,7 +238,7 @@
               data-tab="clients"
               hidden
             >
-              <span aria-hidden="true">♙</span>Клиенты</button
+              <span data-icon="profile"></span>Клиенты</button
             ><button
               id="tab-tasks"
               type="button"
@@ -245,7 +248,7 @@
               data-tab="tasks"
               hidden
             >
-              <span aria-hidden="true">≡</span>Задачи</button
+              <span data-icon="tasks"></span>Задачи</button
             ><button
               id="tab-client-home"
               type="button"
@@ -275,7 +278,7 @@
               data-tab="client-review"
               hidden
             >
-              На согласование</button
+              Решения</button
             ><button
               id="tab-notifications"
               type="button"
@@ -284,7 +287,7 @@
               aria-controls="panel-notifications"
               data-tab="notifications"
             >
-              <span aria-hidden="true">◉</span>Уведомления
+              <span data-icon="notifications"></span>Уведомления
               <span id="notification-count" class="notification-count" hidden
                 >0</span
               ></button
@@ -307,7 +310,7 @@
               data-tab="recovery"
               hidden
             >
-              <span aria-hidden="true">⌑</span>Запросы на восстановление
+              <span data-icon="recovery"></span>Запросы на восстановление
             </button>
           </nav>
           <div class="sidebar-bottom">
@@ -386,11 +389,10 @@
             <article id="project-content" hidden>
               <div id="project-heading" class="project-heading" hidden>
                 <div>
-                  <p class="eyebrow">Рабочее пространство проекта</p>
+                  <span id="project-status" class="badge"></span>
                   <h1 id="project-title"></h1>
-                  <p id="project-client" class="muted"></p>
+                  <p id="project-description" class="muted"></p><p id="project-client" class="muted"></p>
                 </div>
-                <span id="project-status" class="badge"></span>
                 <div class="project-heading-progress">
                   <p id="project-header-progress-text" class="muted"></p>
                   <progress
@@ -400,7 +402,8 @@
                     aria-label="Прогресс по этапам"
                   ></progress>
                 </div>
-                <div id="project-actions" class="project-actions"></div>
+                <details id="project-details"><summary>О проекте</summary><div id="project-actions" class="project-actions"></div></details>
+                <div id="project-cover" class="project-cover" aria-hidden="true"></div>
               </div>
               <nav
                 id="project-navigation"
@@ -427,7 +430,7 @@
                   aria-controls="panel-files"
                   data-tab="files"
                 >
-                  <span aria-hidden="true">▧</span>Файлы проекта</button
+                  <span aria-hidden="true">▧</span>Файлы</button
                 ><button
                   id="tab-review"
                   type="button"
@@ -438,6 +441,8 @@
                 >
                   <span aria-hidden="true">✓</span>Согласования</button
                 ><button
+                  id="tab-project-tasks" type="button" role="tab" aria-selected="false" aria-controls="panel-project-tasks" data-tab="project-tasks">Задачи</button><button
+                  id="tab-project-history" type="button" role="tab" aria-selected="false" aria-controls="panel-project-history" data-tab="project-history">История</button><button
                   id="tab-settings"
                   type="button"
                   role="tab"
@@ -519,6 +524,8 @@
                   <a href="https://t.me/Kevbrina_Diana">Написать студии →</a>
                 </div>
               </section>
+              <section id="panel-project-history" data-tab-panel="project-history" role="tabpanel" aria-labelledby="tab-project-history" hidden><h2>История материалов проекта</h2><div id="project-history-list"></div></section>
+              <section id="panel-project-tasks" data-tab-panel="project-tasks" role="tabpanel" aria-labelledby="tab-project-tasks" hidden><h2>Задачи проекта</h2><div id="project-task-list"></div></section>
               <section
                 id="panel-review"
                 data-tab-panel="review"
@@ -597,6 +604,7 @@
                     <p class="eyebrow">Библиотека проекта</p>
                     <h2 id="library-title">Файлы проекта</h2>
                     <p id="library-count" class="muted"></p>
+                    <button id="library-unassigned" type="button" class="text-button" hidden>Файлы без этапа →</button>
                   </div>
                   <button id="library-upload" type="button" class="primary">
                     Загрузить файлы
@@ -645,21 +653,31 @@
                       <option value="name">По названию</option>
                       <option value="document-date">По дате документа</option>
                     </select></label
-                  ><button
-                    id="library-album-toggle"
-                    type="button"
-                    class="text-button"
                   >
-                    Смотреть альбом
-                  </button>
                 </div>
                 <p
                   id="library-results-count"
                   class="library-results-count"
                   role="status"
                 ></p>
-                <div id="project-gallery" hidden></div>
+                <section id="library-publication" aria-label="Отправка файлов клиенту" hidden>
+                  <div class="library-publication-actions">
+                    <label class="library-choice">
+                      <input id="library-select-drafts" type="checkbox" />
+                      Выбрать все черновики
+                    </label>
+                    <span id="library-selection-count" role="status"></span>
+                    <button id="library-publish" type="button" class="primary" disabled>
+                      Отправить на согласование
+                    </button>
+                  </div>
+                  <p id="library-publication-info" role="status"></p>
+                </section>
                 <div id="library-content"></div>
+                <div id="library-read-error" hidden>
+                  <p id="library-read-error-text" role="alert"></p>
+                  <button id="library-retry-list" type="button" class="text-button">Повторить загрузку списка</button>
+                </div>
                 <div id="library-empty" class="library-empty" hidden>
                   <h3>Здесь пока нет файлов</h3>
                   <p id="library-empty-text"></p>
@@ -1141,96 +1159,36 @@
               aria-labelledby="tab-workspace"
               hidden
             >
-              <div class="section-title">
-                <div>
-                  <p class="eyebrow">Студия / Рабочий день</p>
-                  <h1>Сегодня в студии</h1>
-                  <p id="workspace-calendar" class="muted"></p>
+              <div class="section-title studio-day">
+                <div><h1>Сегодня в студии</h1><p id="workspace-calendar" class="muted"></p></div>
+                <div class="workspace-quick-actions">
+                  <button type="button" class="secondary" id="workspace-new-task">Создать задачу</button>
+                  <button type="button" class="primary" id="workspace-new-project">Новый проект</button>
                 </div>
               </div>
               <p id="workspace-message" role="status" class="muted"></p>
               <div id="workspace-metrics" class="workspace-metrics"></div>
-              <div class="workspace-quick-actions">
-                <button
-                  type="button"
-                  class="text-button"
-                  id="workspace-new-project"
-                >
-                  Создать проект →</button
-                ><button
-                  id="workspace-new-task"
-                  type="button"
-                  class="text-button"
-                >
-                  Создать задачу →</button
-                ><button
-                  type="button"
-                  class="text-button"
-                  data-open-tab="clients"
-                >
-                  Клиенты →</button
-                ><button
-                  type="button"
-                  class="text-button"
-                  data-open-tab="projects"
-                >
-                  Открыть проекты →</button
-                ><button
-                  type="button"
-                  class="text-button"
-                  data-open-tab="recovery"
-                >
-                  Запросы на восстановление →
-                </button>
-              </div>
-              <div
-                id="workspace-project-strip"
-                class="studio-project-strip"
-              ></div>
               <div class="studio-grid">
-                <div class="studio-main">
-                  <div class="section-title">
-                    <h2>Задачи студии</h2>
-                    <button
-                      class="text-button"
-                      type="button"
-                      data-open-tab="tasks"
-                    >
-                      Все задачи →
-                    </button>
-                  </div>
-                  <div
-                    id="workspace-task-queue"
-                    class="studio-task-queue"
-                  ></div>
-                  <div class="workspace-attention-filters">
-                    <label
-                      >Проект<select id="workspace-project-filter">
-                        <option value="">Все активные проекты</option>
-                      </select></label
-                    ><label
-                      >Требует внимания<select id="workspace-type-filter">
-                        <option value="">Все события</option>
-                        <option value="changes_requested">
-                          Нужны изменения
-                        </option>
-                        <option value="unanswered_comment">Ждёт ответа</option>
-                      </select></label
-                    >
-                  </div>
-                  <div
-                    id="workspace-attention"
-                    class="workspace-sections"
-                  ></div>
-                </div>
-                <aside class="studio-agenda">
-                  <h2>Ближайшие сроки</h2>
-                  <div
-                    id="workspace-deadlines"
-                    class="workspace-sections"
-                  ></div>
-                </aside>
+                <section class="studio-main studio-card">
+                  <div class="section-title"><h2>Требует внимания</h2><details class="studio-filters">
+                    <summary>Фильтры</summary>
+                    <div class="workspace-attention-filters">
+                      <label>Проект<select id="workspace-project-filter"><option value="">Все активные проекты</option></select></label>
+                      <label>Событие<select id="workspace-type-filter"><option value="">Все события</option><option value="changes_requested">Нужны изменения</option><option value="unanswered_comment">Ждёт ответа</option></select></label>
+                    </div>
+                  </details></div>
+                  <div id="workspace-attention" class="workspace-sections"></div>
+                </section>
+                <section class="studio-agenda studio-card">
+                  <div class="section-title"><h2>Задачи на сегодня</h2><button class="text-button" type="button" data-open-tab="tasks">Все задачи →</button></div>
+                  <div id="workspace-task-queue" class="studio-task-queue"></div>
+                </section>
               </div>
+              <section id="workspace-projects-section">
+                <div class="section-title"><h2>Проекты в работе</h2><button class="text-button" type="button" data-open-tab="projects">Все проекты →</button></div>
+                <div id="workspace-project-strip" class="studio-project-strip"></div>
+              </section>
+              <details id="workspace-deadline-section" class="studio-details"><summary>Ближайшие сроки</summary><div id="workspace-deadlines" class="workspace-sections"></div></details>
             </section>
             <section
               id="panel-tasks"
@@ -1383,12 +1341,6 @@
             <p id="upload-project-name">Проект: не выбран</p>
             <p id="upload-client-name">Клиент: не выбран</p>
           </div>
-          <label for="upload-file">Файлы (можно выбрать несколько)</label
-          ><input id="upload-file" name="file" type="file" multiple required />
-          <p class="muted upload-batch-hint">
-            Выберите до 20 файлов за один раз (до 10 МБ каждый). Для документов
-            можно указать реквизиты отдельно.
-          </p>
           <label for="upload-category">Раздел</label
           ><select id="upload-category" name="category">
             <option value="result">Материалы проекта</option>
@@ -1398,21 +1350,22 @@
           ><select id="upload-stage" name="stageId">
             <option value="">Без привязки к этапу</option>
           </select>
+          <label for="upload-file">Файлы (можно выбрать несколько)</label
+          ><input id="upload-file" name="file" type="file" multiple required />
+          <p class="muted upload-batch-hint">
+            До 20 файлов за один раз, до 10 МБ каждый.
+          </p>
           <label class="recovery-identity"
             ><input
               id="upload-for-review"
               name="review"
               type="checkbox"
               value="yes"
-            /><span
-              >Отправить на согласование клиенту (результат с выбранным
-              этапом)</span
-            ></label
+            /><span>Сразу отправить клиенту на согласование</span></label
           >
           <p class="muted review-upload-help">
-            Обычная загрузка сохраняет файлы без запроса согласования. При
-            загрузке нескольких материалов на согласование каждый будет
-            отдельным материалом.
+            Без этой галочки файлы видны только студии. Их можно выбрать
+            и отправить позже из списка файлов.
           </p>
           <div id="upload-file-cards" class="upload-file-cards" hidden></div>
           <p id="library-upload-message" role="alert"></p>

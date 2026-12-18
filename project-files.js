@@ -37,15 +37,15 @@
         versions: ordered,
         stage,
         document,
-        title: document
+        title: document && !file.review
           ? file.document?.title || file.name.replace(/\.[^.]+$/, "")
           : globalThis.ITDProjectState.materialLabel({
               title: file.review?.title,
               file,
-              stage,
+              originalName: ordered.at(-1).name,
             }),
         type: format(file),
-        status: file.review?.status || null,
+        status: file.review?.reopenedNoteId ? "changes_requested" : file.review?.status || null,
       };
     });
   }
@@ -62,7 +62,7 @@
       query = "",
       stage = "",
       type = "",
-      sort = "newest",
+      sort = "oldest",
     } = {},
   ) {
     const needle = normalize(query);
@@ -112,7 +112,7 @@
                 a.file.document?.date || "",
               ) || b.file.id - a.file.id
             : sort === "oldest"
-              ? a.file.id - b.file.id
+              ? a.versions.at(-1).id - b.versions.at(-1).id
               : b.file.id - a.file.id,
       );
   }

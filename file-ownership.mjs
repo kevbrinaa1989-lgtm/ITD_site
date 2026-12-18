@@ -54,7 +54,7 @@ export function initFileOwnership({ db, transaction, removeFile }) {
         json(res, 200, {
           projectId: p.id,
           stageId,
-          files: projectFiles(db, p.id, stageId).filter(
+          files: projectFiles(db, p.id, user, stageId).filter(
             (f) => !category || f.category === category,
           ),
         }),
@@ -137,11 +137,15 @@ export function initFileOwnership({ db, transaction, removeFile }) {
         )
           fail(400, "При переименовании сохраните расширение файла");
       }
-      if (m)
+      if (m) {
         db.prepare(
           "UPDATE review_materials SET stageId=?,title=? WHERE id=?",
         ).run(stageId, title, m.id);
-      else {
+        if ("title" in b && f.category === "document")
+          db.prepare(
+            "UPDATE document_cards SET title=? WHERE fileId=(SELECT fileId FROM review_versions WHERE materialId=? ORDER BY versionNumber DESC LIMIT 1)",
+          ).run(title, m.id);
+      } else {
         db.prepare("UPDATE files SET stageId=? WHERE id=?").run(stageId, f.id);
         if ("title" in b) {
           if (f.category === "document")
@@ -172,7 +176,7 @@ export function initFileOwnership({ db, transaction, removeFile }) {
       return {
         projectId: p.id,
         stageId,
-        files: projectFiles(db, p.id, stageId).filter((row) =>
+        files: projectFiles(db, p.id, user, stageId).filter((row) =>
           m ? row.review?.materialId === m.id : row.id === f.id,
         ),
       };

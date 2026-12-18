@@ -9,9 +9,17 @@ export async function dismissWelcome(page) {
   }
 }
 
+export async function leaveApproval(page) {
+  const back = page.locator("#approval-center .ac-brand");
+  if (await back.isVisible()) {
+    await back.click();
+    await page.locator('#approval-center').waitFor({state:'hidden'});
+  }
+}
 export async function openGlobal(page, key) {
   await page.locator("#app-view").waitFor({ state: "visible" });
   await dismissWelcome(page);
+  await leaveApproval(page);
   if (!(await closeUpload(page))) return false;
   const tab = page.locator(`#tab-${key}`);
   if (!(await tab.isVisible()))
@@ -60,24 +68,30 @@ export async function closeUpload(page) {
   }
   return true;
 }
+export async function openProjectActions(page) {
+  const details = page.locator("#project-details");
+  if (!(await details.evaluate(el => el.open))) await details.locator("summary").click();
+}
+export async function openUnassignedFiles(page) {
+  await page.getByRole("tab", { name: "Файлы", exact: true }).click();
+  const unassigned = page.getByRole("button", { name: "Файлы без этапа →" });
+  if (await unassigned.isVisible()) await unassigned.click();
+}
+
 export async function openFiles(
   page,
   category = "all",
-  { album = false, stageIndex = null } = {},
+  { stageIndex = null } = {},
 ) {
   await closeUpload(page);
-  if (stageIndex === null) await page.locator("#tab-files").click();
+  await leaveApproval(page);
+  if (stageIndex === null) await openUnassignedFiles(page);
   else {
     await page.locator("#tab-overview").click();
-    await page.locator("#project-route .route-step").nth(stageIndex).click();
-    await page
-      .locator("#project-route .route-links > .panel")
-      .nth(category === "document" ? 1 : 0)
-      .getByRole("button")
-      .click();
+    await page.locator("#project-route .overview-picker select").selectOption({index:stageIndex});
+    await page.locator("#project-route .overview-links").getByRole("button", {name: category === "document" ? /^Документы этапа/ : /^Все материалы/}).click();
   }
   await page.locator(`[data-library-category="${category}"]`).click();
-  if (album) await page.locator("#library-album-toggle").click();
 }
 export async function openUpload(page, { document = false } = {}) {
   if (await page.locator("#library-upload-dialog").isVisible()) return;
@@ -89,6 +103,7 @@ export async function openUpload(page, { document = false } = {}) {
     await page.locator("#upload-file-form").waitFor({ state: "visible" });
     return;
   }
+  await openProjectActions(page);
   await page
     .locator("#project-actions")
     .getByRole("button", {

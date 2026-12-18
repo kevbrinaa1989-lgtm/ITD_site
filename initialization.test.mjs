@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm, readFile, writeFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { randomBytes, createHash } from "node:crypto";
@@ -76,7 +76,9 @@ test("fresh initialization creates private administrator storage that survives r
   let server;
   try {
     const initialized=await initializeData({adminEmail:" OWNER@example.test ",adminPassword:password,settingsFile,dataRoot});
-    assert.equal(initialized.counts.users,1);assert.equal(initialized.counts.projects,0);assert.equal(initialized.counts.files,0);assert.match(initialized.dataDir,new RegExp(`${dataRoot.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}/data-`));
+    assert.equal(initialized.counts.users,1);assert.equal(initialized.counts.projects,0);assert.equal(initialized.counts.files,0);
+    assert.equal(dirname(initialized.dataDir),dataRoot);
+    assert.match(basename(initialized.dataDir),/^data-/);
     assert.equal(configuredData({settingsFile}),initialized.dataDir);verifyBackup(initialized.backupDir);
     const db=new DatabaseSync(join(initialized.dataDir,"itd.sqlite"),{readOnly:true});try{const users=db.prepare("SELECT email,role,password FROM users").all();assert.equal(users.length,1);assert.equal(users[0].email,adminEmail);assert.equal(users[0].role,"admin");assert.notEqual(users[0].password,password);assert.match(users[0].password,/^[a-f0-9]{32}:[a-f0-9]{128}$/);}finally{db.close();}
     await assertSecretAbsent(root,password);
@@ -84,7 +86,7 @@ test("fresh initialization creates private administrator storage that survives r
     server=await startServer({storageOptions:{settingsFile}},{cwd:root,env:{ITD_ADMIN_EMAIL:"forgotten-old-admin@example.test",ITD_ADMIN_PASSWORD:randomBytes(24).toString("hex")}});const admin=await login(server,adminEmail,password);
     const {user}=await json(server,"/api/register",{method:"POST",body:{name:"Demo client",email:clientEmail,password:clientPassword}},201);assert.equal(user.role,"client");
     const project=await json(server,"/api/projects",{method:"POST",cookie:admin,body:{title:"Project after fresh setup",clientId:user.id}},201);
-    const file=await json(server,`/api/projects/${project.id}/files`,{method:"POST",cookie:admin,body:{name:"contract.txt",category:"document",contentType:"text/plain",data:Buffer.from("Signed temporary document").toString("base64")}},201);
+    const file=await json(server,`/api/projects/${project.id}/files`,{method:"POST",cookie:admin,body:{name:"contract.txt",category:"document",contentType:"text/plain",review:true,data:Buffer.from("Signed temporary document").toString("base64")}},201);
     await server.stop();server=null;
     const reopened=new DatabaseSync(join(initialized.dataDir,"itd.sqlite"),{readOnly:true});try{const accounts=reopened.prepare("SELECT email,role FROM users ORDER BY email").all();assert.equal(accounts.length,2);assert.equal(accounts.some(account=>account.email==="forgotten-old-admin@example.test"),false);assert.deepEqual(accounts.filter(account=>account.role==="admin").map(account=>account.email),[adminEmail]);}finally{reopened.close();}
     server=await startServer({storageOptions:{settingsFile}},{cwd:dataRoot});const client=await login(server,clientEmail,clientPassword);await login(server,adminEmail,password);

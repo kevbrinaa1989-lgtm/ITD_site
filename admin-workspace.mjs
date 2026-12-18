@@ -1,3 +1,5 @@
+import { activeReopen } from "./material-review.mjs";
+
 const TASK_STATUSES = ["todo", "in_progress", "completed", "cancelled"];
 const PRIORITIES = ["normal", "high", "urgent"];
 const iso = (value) => (value == null ? null : new Date(value).toISOString());
@@ -239,27 +241,37 @@ export function initAdminWorkspace({ db, now = Date.now }) {
       `SELECT s.id,s.title,s.status,s.projectId,p.title AS projectTitle,s.startDate,s.plannedEndDate FROM stages s JOIN projects p ON p.id=s.projectId ORDER BY s.plannedEndDate IS NULL,s.plannedEndDate,s.id`,
     ).filter((s) => ids.has(s.projectId) && s.status !== "completed");
     const versions =
-      all(`SELECT m.id AS materialId,v.id AS versionId,v.versionNumber,m.projectId,p.title AS projectTitle,m.stageId,s.title AS stageTitle,m.title,v.status,v.createdAt,p.clientId,u.name AS clientName,u.email AS clientEmail,w.firstViewedAt,w.lastViewedAt,
+      all(`SELECT m.id AS materialId,v.id AS versionId,v.versionNumber,m.projectId,p.title AS projectTitle,m.stageId,COALESCE(s.title,'Без привязки к этапу') AS stageTitle,m.title,v.status,v.createdAt,p.clientId,u.name AS clientName,u.email AS clientEmail,w.firstViewedAt,w.lastViewedAt,
+      f.name AS fileName, f.category, (SELECT original.name FROM review_versions first JOIN files original ON original.id=first.fileId
+        WHERE first.materialId=m.id ORDER BY first.versionNumber LIMIT 1) AS originalName,
       NOT EXISTS(SELECT 1 FROM review_versions n WHERE n.materialId=m.id AND n.versionNumber>v.versionNumber) AS isCurrent
-      FROM review_materials m JOIN review_versions v ON v.materialId=m.id JOIN projects p ON p.id=m.projectId LEFT JOIN users u ON u.id=p.clientId JOIN stages s ON s.id=m.stageId LEFT JOIN review_views w ON w.versionId=v.id AND w.userId=p.clientId ORDER BY v.createdAt,v.id`).filter(
+      FROM review_materials m JOIN review_versions v ON v.materialId=m.id JOIN files f ON f.id=v.fileId
+      JOIN projects p ON p.id=m.projectId LEFT JOIN users u ON u.id=p.clientId LEFT JOIN stages s ON s.id=m.stageId LEFT JOIN review_views w ON w.versionId=v.id AND w.userId=p.clientId ORDER BY v.createdAt,v.id`).filter(
         (m) => ids.has(m.projectId),
       );
     const current = versions.filter((v) => v.isCurrent),
       attention = [],
       waiting = [];
     for (const m of versions) {
+      const reopened = m.isCurrent && m.status === "pending_approval" && activeReopen(db, m.materialId, m.versionId);
+      const needsChanges = m.isCurrent && (m.status === "changes_requested" || !!reopened);
       const clientMessage = get(
-        "SELECT e.id,e.body,e.createdAt,u.name AS actorName FROM review_events e JOIN users u ON u.id=e.actorId WHERE e.versionId=? AND e.type IN ('comment','changes_requested') AND length(trim(e.body))>0 ORDER BY e.id DESC LIMIT 1",
+        `SELECT e.id,e.body,e.createdAt,u.name AS actorName
+         FROM review_events e JOIN users u ON u.id=e.actorId
+         WHERE e.versionId=? AND (e.type='comment' OR (e.type='changes_requested' AND ?))
+           AND length(trim(e.body))>0
+         ORDER BY e.id DESC LIMIT 1`,
         m.versionId,
+        Number(needsChanges),
       );
       const reply = get(
         "SELECT max(id) AS id FROM review_events WHERE versionId=? AND type='admin_reply'",
         m.versionId,
       );
       const unanswered = clientMessage && clientMessage.id > (reply?.id ?? 0);
+      const message = reopened && (!unanswered || reopened.createdAt >= clientMessage.createdAt) ? reopened : clientMessage;
       const reasons = [];
-      if (m.isCurrent && m.status === "changes_requested")
-        reasons.push("changes_requested");
+      if (needsChanges) reasons.push("changes_requested");
       if (unanswered) reasons.push("unanswered_comment");
       const base = {
         materialId: m.materialId,
@@ -273,22 +285,25 @@ export function initAdminWorkspace({ db, now = Date.now }) {
         stageId: m.stageId,
         stageTitle: m.stageTitle,
         title: m.title,
+        fileName: m.fileName,
+        category: m.category,
+        originalName: m.originalName,
         status: m.status,
       };
       if (reasons.length)
         attention.push({
           ...base,
           reasons,
-          createdAt: iso(clientMessage?.createdAt ?? m.createdAt),
-          lastClientMessage: clientMessage
+          createdAt: iso(message?.createdAt ?? m.createdAt),
+          lastClientMessage: message
             ? {
-                body: clientMessage.body,
-                createdAt: iso(clientMessage.createdAt),
-                actorName: clientMessage.actorName,
+                body: message.body,
+                createdAt: iso(message.createdAt),
+                actorName: message.actorName,
               }
             : null,
         });
-      if (m.isCurrent && m.clientId !== null && m.status === "pending_approval") {
+      if (m.isCurrent && m.clientId !== null && m.status === "pending_approval" && !reopened) {
         const cycle = get(
           "SELECT createdAt FROM review_events WHERE versionId=? AND type IN ('submitted','version_uploaded','approval_cancelled') ORDER BY id DESC LIMIT 1",
           m.versionId,

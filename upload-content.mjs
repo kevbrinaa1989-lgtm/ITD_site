@@ -1,5 +1,7 @@
 import { crc32, inflateRawSync, inflateSync } from 'node:zlib';
 import { TextDecoder } from 'node:util';
+import { maxUploadBytes } from "./upload-limits.mjs";
+export { maxUploadBytes };
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const MAX_EXPANDED = 100 * 1024 * 1024;
 const types = {jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',pdf:'application/pdf',txt:'text/plain',zip:'application/zip',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'};
@@ -128,7 +130,7 @@ function office(entries,ext) {
 }
 export function validateUploadContent(ext,bytes,fail) {
   try {
-    check(Buffer.isBuffer(bytes) && bytes.length>0 && bytes.length<=10*1024*1024);
+    check(Buffer.isBuffer(bytes) && bytes.length>0 && bytes.length<=maxUploadBytes);
     if(ext==='png')png(bytes);else if(ext==='jpg'||ext==='jpeg')jpeg(bytes);else if(ext==='webp')webp(bytes);else if(ext==='pdf')pdf(bytes);else if(ext==='txt')text(bytes);
     else if(['zip','docx','xlsx'].includes(ext)){const entries=zip(bytes);if(ext!=='zip')office(entries,ext);}
     else invalid();
@@ -142,4 +144,23 @@ export function validateUploadFile({name,contentType,bytes}) {
   const ext=typeof name==='string'?name.split('.').pop().toLowerCase():'';
   check(types[ext] && contentType===types[ext]);
   validateUploadContent(ext,bytes);
+}
+
+export function decodeUpload({ name, contentType, data }, fail) {
+  if (typeof name !== "string" || !name.trim() || name.length > 180 || /[\x00-\x1f/\\]/.test(name) || !name.isWellFormed())
+    fail(400, "Некорректное имя файла");
+  const ext = name.split(".").pop().toLowerCase();
+  if (!Object.hasOwn(types, ext) || contentType !== types[ext])
+    fail(400, "Тип файла не поддерживается");
+  if (typeof data !== "string" || data.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(data))
+    fail(400, "Некорректные данные файла");
+  if (data.length > 4 * Math.ceil(maxUploadBytes / 3))
+    fail(413, "Максимальный размер файла — 10 МБ");
+  const bytes = Buffer.from(data, "base64");
+  if (bytes.toString("base64") !== data)
+    fail(400, "Некорректные данные файла");
+  if (!bytes.length || bytes.length > maxUploadBytes)
+    fail(413, "Максимальный размер файла — 10 МБ");
+  validateUploadContent(ext, bytes, fail);
+  return bytes;
 }

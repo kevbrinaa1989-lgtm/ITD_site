@@ -2,7 +2,7 @@ import http from "node:http";
 import { createSecurityPolicy } from "./security-policy.mjs";
 import { hashPassword, hashPasswordSync, verifyPassword } from "./passwords.mjs";
 import { initInvitations } from "./invitation.mjs";
-import { validateUploadContent } from "./upload-content.mjs";
+import { decodeUpload } from "./upload-content.mjs";
 import { migrateProjectProfile } from "./project-profile-migration.mjs";
 import { validateProfile } from "./profile.mjs";
 import { DatabaseSync } from "node:sqlite";
@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 import { openConfiguredData } from "./data-storage.mjs";
 import { initPasswordRecovery } from "./password-recovery.mjs";
 import { initAdminManagement } from "./admin-management.mjs";
+import { initApprovalCenter } from "./approval-center.mjs";
+import { createRemarkAttachments } from "./remark-attachments.mjs";
 import { initMaterialReview } from "./material-review.mjs";
 import { initAdminWorkspace, validateStageDates } from "./admin-workspace.mjs";
 import { migrateFileOwnership } from "./file-ownership-migration.mjs";
@@ -108,6 +110,13 @@ export function createApp(options = {}) {
       previewType(file, readFileSync(join(dataDir, "files", file.path))),
   });
   migrateFileOwnership(db, {dataDir});
+  const remarkAttachments = createRemarkAttachments({db, folder: join(dataDir, "files"), review, fail});
+  const approvalCenter = initApprovalCenter({
+    db, review, remarkAttachments,
+    readFile: f => readFileSync(join(dataDir, "files", f.path)),
+    previewCheck: f => previewType(f, readFileSync(join(dataDir, "files", f.path))),
+    fontPath: join(ROOT, "assets/fonts/itd-font-1.ttf"),
+  });
   const fileOwnership = initFileOwnership({db, transaction:review.transaction, removeFile: f => {try {unlinkSync(join(dataDir,"files",f.path));} catch(e) {if(e.code!=="ENOENT")throw e;}}});
   const invitations = initInvitations({db, passwordHash: hashPassword, now: options.invitationNow});
   const uploadIntents = createUploadIntents({ now: options.uploadIntentNow });
@@ -122,9 +131,10 @@ export function createApp(options = {}) {
   const body = async (req) => {
     let chunks = [],
       size = 0;
-    const max = req.url?.match(/^\/api\/projects\/\d+\/files(?:\?|$)/)
-      ? 14 * 1024 * 1024
-      : 16 * 1024;
+    const fileUpload = /^\/api\/(?:projects\/\d+\/files|approval-center\/versions\/\d+\/attachments)(?:\?|$)/.test(req.url);
+    const reviewMetadata = req.url?.startsWith("/api/approval-center/") ||
+      (req.method === "POST" && /^\/api\/material-versions\/\d+\/comments(?:\?|$)/.test(req.url));
+    const max = fileUpload ? 14 * 1024 * 1024 : reviewMetadata ? 2 * 1024 * 1024 : 16 * 1024;
     for await (const chunk of req) {
       size += chunk.length;
       if (size > max) fail(413, "Запрос слишком большой");
@@ -212,7 +222,8 @@ export function createApp(options = {}) {
         if (
           await workspace.handle({ req, res, path, method, url, user, body, json, fail })
         ) return;
-        if (await review.handle({ req, res, path, method, user, body, json, fail }))
+        if (await approvalCenter.handle({req, res, path, method, url, user, body, json})) return;
+        if (await review.handle({ req, res, path, method, user, body, json, fail, remarkAttachments }))
           return;
         if (await fileOwnership.handle({req,res,path,method,url,user,project,admin,body,json,fail})) return;
         if (await management({req,res,path,method,url,user,body,json,fail})) return;
@@ -550,39 +561,9 @@ export function createApp(options = {}) {
             if(!get("SELECT id FROM files WHERE id=? AND projectId=? AND stageId IS ?",prepared.result.id,p.id,b.stageId??null)) fail(409,"Файл уже перемещён или удалён. Обновите данные.");
             return json(res, 201, prepared.result);
           }
-          const types = {
-            pdf: "application/pdf",
-            png: "image/png",
-            jpg: "image/jpeg",
-            jpeg: "image/jpeg",
-            webp: "image/webp",
-            txt: "text/plain",
-            docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            zip: "application/zip",
-          };
-          if (
-            !text(b.name, 180) ||
-            /[\x00-\x1f\/\\]/.test(b.name) ||
-            !["result", "document"].includes(b.category)
-          )
-            fail(400, "Некорректное имя или категория файла");
-          const ext = b.name.split(".").pop().toLowerCase();
-          if (!types[ext] || b.contentType !== types[ext])
-            fail(400, "Тип файла не поддерживается");
-          if (
-            typeof b.data !== "string" ||
-            b.data.length > 13981016 ||
-            b.data.length % 4 !== 0 ||
-            /[^A-Za-z0-9+/=]/.test(b.data)
-          )
-            fail(400, "Некорректные данные файла");
-          const bytes = Buffer.from(b.data, "base64");
-          if (bytes.toString("base64") !== b.data)
-            fail(400, "Некорректные данные файла");
-          if (!bytes.length || bytes.length > 10 * 1024 * 1024)
-            fail(413, "Максимальный размер файла — 10 МБ");
-          validateUploadContent(ext,bytes,fail);
+          if (!["result", "document"].includes(b.category))
+            fail(400, "Некорректная категория файла");
+          const bytes = decodeUpload(b, fail);
           if (
             b.stageId != null &&
             (!Number.isSafeInteger(b.stageId) ||
@@ -607,10 +588,12 @@ export function createApp(options = {}) {
                   "expectedVersionId",
                   "document",
                   "uploadIntent",
+                  "correctionReport",
                 ].includes(key),
             )
           )
             fail(400, "Недопустимые поля запроса");
+          const reviewPlan = review.validateUpload(b, p.id, user, fail);
           let document = null;
           if (b.category === "result" && "document" in b)
             fail(400, "Реквизиты допускаются только для документов");
@@ -621,10 +604,14 @@ export function createApp(options = {}) {
               Object.keys(d).some((key) => !["title", "kind", "number", "date"].includes(key))
             )
               fail(400, "Некорректные реквизиты документа");
-            const title = d.title ?? b.name.replace(/\.[^.]+$/, "").slice(0, 160),
-              kind = d.kind ?? "Документ",
-              number = d.number ?? "",
-              date = d.date ?? "";
+            const previous = reviewPlan?.expectedVersionId && get(
+              `SELECT d.* FROM review_versions v JOIN document_cards d ON d.fileId=v.fileId WHERE v.id=?`,
+              reviewPlan.expectedVersionId,
+            );
+            const title = d.title ?? previous?.title ?? b.name.replace(/\.[^.]+$/, "").slice(0, 160),
+              kind = d.kind ?? previous?.kind ?? "Документ",
+              number = d.number ?? previous?.docNumber ?? "",
+              date = d.date ?? previous?.docDate ?? "";
             if (
               !text(title, 160) || typeof kind !== "string" || kind.length > 60 ||
               !kind.trim() || typeof number !== "string" || number.length > 64 ||
@@ -638,7 +625,8 @@ export function createApp(options = {}) {
               title: title.trim(), kind: kind.trim(), number: number.trim(), date,
             };
           }
-          review.validateUpload(b, p.id, user, fail);
+          if (b.materialId) approvalCenter.reportValidation(b, b.materialId);
+          else if (b.correctionReport) fail(400, "Отчёт исправлений требует существующий материал");
           const storage = randomBytes(24).toString("hex");
           writeFileSync(join(dataDir, "files", storage), bytes, {
             mode: 0o600,
@@ -666,6 +654,7 @@ export function createApp(options = {}) {
                   id, document.title, document.kind, document.number || null, document.date || null,
                 );
               const fileReview = review.attachFile(id, b, p.id, user, fail);
+              if (fileReview) approvalCenter.attachCorrection(b, fileReview.versionId, user);
               return {
                 id,
                 name: b.name,
@@ -691,6 +680,7 @@ export function createApp(options = {}) {
           if (!f) fail(404, "Файл не найден");
           project(f.projectId);
           if (method === "GET" && match[2]) {
+            if (user.role !== "admin" && !review.isLinked(f.id)) fail(404, "Файл не найден");
             const bytes = readFileSync(join(dataDir, "files", f.path));
             const preview = match[2] === "/preview";
             const contentType = preview ? previewType(f, bytes) : f.contentType;
@@ -740,10 +730,14 @@ export function createApp(options = {}) {
         "/accept-invitation": "invitation.html",
         "/accept-invitation/": "invitation.html",
         "/upload-context.js": "upload-context.js",
+        "/upload-limits.mjs": "upload-limits.mjs",
         "/material-preview.js": "material-preview.js",
         "/material-review.js": "material-review.js",
+        "/approval-center.js": "approval-center.js",
+        "/approval-viewer.js": "approval-viewer.js",
+        "/approval-thumbnails.js": "approval-thumbnails.js",
+        "/approval-center.css": "approval-center.css",
         "/file-viewer.js": "file-viewer.js",
-        "/project-gallery.js": "project-gallery.js",
         "/cabinet.css": "cabinet.css",
         "/cabinet-route.css": "cabinet-route.css",
         "/project-state.js": "project-state.js",
@@ -776,6 +770,10 @@ export function createApp(options = {}) {
       } catch (e) {
         if (e.code === "ENOENT") fail(404, "Страница не найдена");
         throw e;
+      }
+      if (["tilda-home-connected-fixed.html", "tilda-anketa-connected-fixed.html"].includes(file)) {
+        // Tilda supplies the viewport when embedded. These routes serve the fragments standalone.
+        bytes = Buffer.concat([Buffer.from('<meta name="viewport" content="width=device-width, initial-scale=1">\n'), bytes]);
       }
       if (["reset-password.html","recovery.js","invitation.html","invitation-accept.js"].includes(file)) {
         res.setHeader("Referrer-Policy", "no-referrer");

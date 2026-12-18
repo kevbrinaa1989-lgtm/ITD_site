@@ -49,12 +49,6 @@
     host.replaceChildren();
     const draft = record.draft;
     const documents = record.form.elements.category?.value === "document";
-    const review = record.form.elements.review;
-    if (review) {
-      review.disabled = documents;
-      review.closest("label").hidden = documents;
-      record.form.querySelector(".review-upload-help").hidden = documents;
-    }
     host.hidden = !draft;
     if (!draft) {
       if (record.statusLine) record.statusLine.textContent = "";
@@ -186,6 +180,29 @@
       busy: false,
     };
     records.set(form, record);
+    form.elements.stageId?.addEventListener("change", () => {
+      const previous = record.draft, current = context();
+      if (!previous || previous.context.stageId === current?.stageId) return;
+      if (record.busy || previous.parameters) {
+        form.elements.stageId.value = String(previous.context.stageId ?? "");
+        h.message("Загрузка уже начата. Повторите её для выбранного этапа или выберите файлы заново.", true);
+        return;
+      }
+      if (previous.user !== h.getUser() || !same(previous.context, current)) {
+        clear(record);
+        h.message("Получатель изменился. Проверьте проект и выберите файлы заново.", true);
+        return;
+      }
+      const draft = {
+        context: { ...current },
+        user: previous.user,
+        items: previous.items.map(({ file, metadata }) => ({ file, metadata })),
+      };
+      record.draft = draft;
+      draft.items[0].ready = prepare(record, draft, draft.items[0]);
+      renderCards(record);
+      showRecipient(record);
+    });
     record.input.addEventListener("change", () => {
       const files = [...record.input.files],
         current = context();
@@ -275,7 +292,7 @@
         }
         if (item.status) item.status.textContent = "Подготовка…";
         const document =
-          extra.category === "document"
+          extra.category === "document" && !extra.materialId
             ? { document: { ...item.metadata } }
             : {};
         const itemParameters = JSON.stringify({ ...extra, ...document });

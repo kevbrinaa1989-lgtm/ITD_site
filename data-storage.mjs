@@ -37,7 +37,10 @@ export function inspectData(folder) {
       db.prepare(`SELECT ${names} FROM ${table} LIMIT 0`).all();
       counts[table] = db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n;
     }
-    for (const file of db.prepare("SELECT path,size FROM files").all()) {
+    const hasAttachments = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approval_remark_attachments'").get();
+    const blobs = "SELECT path,size FROM files" + (hasAttachments
+      ? " UNION ALL SELECT path,size FROM approval_remark_attachments WHERE discarded=0" : "");
+    for (const file of db.prepare(blobs).all()) {
       if (!/^[a-f0-9]{48}$/.test(file.path)) throw problem("Неверный путь документа в базе.");
       if (regular(join(dataDir, "files", file.path)).size !== file.size)
         throw problem(`Размер документа не совпадает: ${file.path}. Данные не изменены.`);

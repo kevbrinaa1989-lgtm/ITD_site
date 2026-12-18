@@ -59,6 +59,7 @@
     today = "";
     selected = null;
     dashboard = null;
+    window.ITDApprovalThumbnails?.clear($("workspace-project-strip"));
     for (const id of [
       "workspace-metrics",
       "workspace-project-strip",
@@ -423,14 +424,15 @@
     card.append(
       node(
         "p",
-        `${material.projectTitle} · ${material.stageTitle}${material.clientName ? ` · ${material.clientName}` : ""}`,
+        `${material.projectTitle} · ${material.stageTitle}${waiting && material.clientName ? ` · ${material.clientName}` : ""}`,
         "workspace-context",
       ),
       node(
         "h3",
         window.ITDUI.materialLabel({
           title: material.title,
-          file: { review: { materialId: material.materialId } },
+          file: { name: material.fileName, category: material.category,
+            review: { materialId: material.materialId, originalName: material.originalName } },
           stage: { title: material.stageTitle },
         }),
       ),
@@ -444,47 +446,34 @@
         ),
         node(
           "p",
-          `Версия ${material.versionNumber || "—"} · Отправлено: ${material.sentAt ? new Date(material.sentAt).toLocaleString("ru-RU") : "Не указано"}${material.firstViewedAt ? ` · Первый просмотр: ${new Date(material.firstViewedAt).toLocaleString("ru-RU")}` : ""}`,
+          `Актуальная версия ${material.versionNumber} · ${material.fileName} · Отправлено: ${material.sentAt ? new Date(material.sentAt).toLocaleString("ru-RU") : "Не указано"}${material.firstViewedAt ? ` · Первый просмотр: ${new Date(material.firstViewedAt).toLocaleString("ru-RU")}` : ""}`,
           "workspace-context",
         ),
       );
-    } else {
-      const statusLabel =
-        {
-          pending_approval: "Ожидает согласования",
-          changes_requested: "Нужны изменения",
-          approved: "Согласован",
-        }[material.status] || material.status;
-      card.append(
-        node(
-          "p",
-          `Версия ${material.versionNumber} · ${statusLabel} · ${material.createdAt ? new Date(material.createdAt).toLocaleString("ru-RU") : "Дата не указана"}`,
-          "workspace-context",
-        ),
-      );
-      if (material.reasons.includes("changes_requested"))
-        card.append(node("span", "Клиент просит изменения", "workspace-tag"));
-      if (material.reasons.includes("unanswered_comment"))
-        card.append(node("span", "Ожидает ответа студии", "workspace-tag"));
-      if (material.lastClientMessage)
-        card.append(
-          node("p", material.lastClientMessage.body, "workspace-comment"),
-          node(
-            "p",
-            `${material.lastClientMessage.actorName || "Клиент"} · ${new Date(material.lastClientMessage.createdAt).toLocaleString("ru-RU")}`,
-            "workspace-context",
-          ),
-        );
+      card.append(button("Открыть материал →", () =>
+        hooks.openMaterial(material.projectId,material.materialId,material.versionId,{panel:"viewer"})));
+      return card;
     }
-    card.append(
-      button("Открыть материал →", () =>
-        hooks.openMaterial(
-          material.projectId,
-          material.materialId,
-          material.versionId,
-        ),
-      ),
-    );
+    const changes = material.reasons.includes("changes_requested");
+    const unanswered = material.reasons.includes("unanswered_comment");
+    const reason = [changes && "Нужны правки", unanswered && "Ждёт ответа"].filter(Boolean).join(" · ");
+    const tag = node("span", reason, "workspace-event-reason");
+    if (changes) tag.classList.add("needs-changes");
+    card.append(tag);
+    if (material.lastClientMessage)
+      card.append(node("p", material.lastClientMessage.body, "workspace-comment"));
+    const actor = material.lastClientMessage?.actorName || material.clientName;
+    const time = material.lastClientMessage?.createdAt || material.createdAt;
+    const details = [actor, time && new Date(time).toLocaleString("ru-RU",{dateStyle:"short",timeStyle:"short"}),
+      (material.isCurrent ? "Актуальная версия " : "Архивная версия ") + material.versionNumber, material.fileName];
+    card.append(node("small",details.filter(Boolean).join(" · "),"workspace-event-meta"));
+    const actions = node("div", undefined, "workspace-event-actions");
+    const openNotes = () => hooks.openMaterial(material.projectId, material.materialId, material.versionId, { panel:"notes" });
+    if (changes) actions.append(button("Открыть замечания →", openNotes));
+    if (unanswered) actions.append(button("Ответить клиенту →", async () => {
+      if (await openNotes()) window.ITDReview.openDiscussion();
+    }));
+    card.append(actions);
     return card;
   }
   function stageCard(stage) {
@@ -507,6 +496,7 @@
     if (hooks.getUser()?.role !== "admin") return;
     const generation = epoch,
       seq = ++dashboardSeq;
+    $("panel-workspace").dataset.ready = "false";
     $("workspace-message").textContent = "Загрузка обзора…";
     try {
       const result = await hooks.api(
@@ -526,35 +516,30 @@
       today = result.todayDate;
       projects = result.projects;
       assignees = result.assignees;
-      $("workspace-calendar").textContent =
-        `${date(today)} · Часовой пояс: ${result.timeZone}`;
+      const day = new Date(today + "T12:00:00").toLocaleDateString("ru-RU", {
+        weekday: "long", day: "numeric", month: "long"
+      });
+      $("workspace-calendar").textContent = day.charAt(0).toUpperCase() + day.slice(1);
+      $("workspace-calendar").title = result.timeZone;
       const metrics = $("workspace-metrics");
       metrics.replaceChildren();
-      for (const [key, label, action] of [
-        [
-          "activeProjects",
-          "Активные проекты",
-          () => hooks.selectTab("projects"),
-        ],
-        [
-          "pendingApproval",
-          "Ждём согласования",
-          () => $("workspace-waiting").scrollIntoView({ block: "start" }),
-        ],
-        ["changesRequested", "Нужны изменения", () => focusAttention()],
-        ["unansweredThreads", "Ждут ответа студии", () => focusAttention()],
-        ["todayTasks", "Задачи на сегодня", () => taskPreset("today")],
-        ["overdueTasks", "Просроченные задачи", () => taskPreset("overdue")],
+      for (const [key, count, label, detail, action] of [
+        ["activeProjects", result.counts.activeProjects, "Проектов в работе", "Все проекты →", () => hooks.selectTab("projects")],
+        ["pendingApproval", result.counts.pendingApproval, "На согласовании", "Ждём решения клиента", () => {
+          const waiting = $("workspace-waiting");
+          waiting.open = true;
+          waiting.scrollIntoView({block: "center"});
+        }],
+        ["attention", result.attention.length, "Требуют внимания", "Материалы с правками и вопросами", focusAttention],
+        ["todayTasks", result.counts.todayTasks, "Задач на сегодня", result.counts.overdueTasks ? "Просрочено задач: " + result.counts.overdueTasks : "Календарь задач →", () => taskPreset("today")],
       ]) {
         const metric = button("", action, "workspace-metric");
         metric.dataset.metric = key;
-        metric.append(
-          node("strong", String(result.counts[key])),
-          node("span", label),
-        );
+        metric.append(node("strong", String(count)), node("span", label), node("small", detail), window.ITDUI.icon(key));
         metrics.append(metric);
       }
       const projectStrip = $("workspace-project-strip");
+      window.ITDApprovalThumbnails.clear(projectStrip);
       projectStrip.replaceChildren();
       for (const project of result.projects
         .filter(window.ITDUI.active)
@@ -564,15 +549,14 @@
           () => hooks.openProject(project.id),
           "studio-project-tile",
         );
-        tile.append(
-          node("span", project.status, "workspace-context"),
-          node("strong", project.title),
-          node("small", "Открыть проект"),
-        );
+        const full = hooks.getProjects().find(p => p.id === project.id);
+        const stage = full && window.ITDProjectState.currentStage(full.stages);
+        tile.append(window.ITDUI.projectCover(full || project),
+          node("strong", project.title), node("span", stage?.title || "Этапы пока не добавлены"),
+          node("small", project.status));
         projectStrip.append(tile);
       }
-      const attention = $("workspace-attention");
-      attention.replaceChildren();
+      $("workspace-projects-section").hidden = !projectStrip.childElementCount;
       renderAttention();
       const deadlines = $("workspace-deadlines");
       deadlines.replaceChildren();
@@ -590,8 +574,8 @@
           group(period, "Этапы", result[key].stages, stageCard);
         deadlines.append(period);
       }
-      if (!deadlines.childElementCount)
-        deadlines.append(node("p", "Нет ближайших сроков.", "empty-note"));
+      $("workspace-deadline-section").hidden = !deadlines.childElementCount;
+      $("panel-workspace").dataset.ready = "true";
       $("workspace-message").textContent = "";
     } catch (error) {
       if (valid(generation) && seq === dashboardSeq)
@@ -601,40 +585,35 @@
   function renderAttention() {
     if (!dashboard) return;
     const host = $("workspace-attention");
+    const waitingOpen = $("workspace-waiting")?.open || false;
     host.replaceChildren();
     const project = $("workspace-project-filter").value,
       type = $("workspace-type-filter").value;
-    group(
-      host,
-      "Требует действий студии",
-      dashboard.attention.filter(
-        (item) =>
-          (!project || String(item.projectId) === project) &&
-          (!type || item.reasons.includes(type)),
-      ),
-      (m) => materialCard(m),
-    );
+    const rowsToReview = dashboard.attention.filter(item => (!project || String(item.projectId) === project) && (!type || item.reasons.includes(type)));
+    const urgent = dashboard.overdue.tasks.filter(t => (!project || String(t.projectId) === project) && !type);
+    for (const item of rowsToReview) host.append(materialCard(item));
+    for (const task of urgent) host.append(taskCard(task, true));
+    if (!rowsToReview.length && !urgent.length)
+      host.append(node("p", project || type ? "По выбранным условиям событий нет." : "Все текущие вопросы разобраны.", "muted"));
     const queue = $("workspace-task-queue");
     queue.replaceChildren();
-    const tasks = [
-      ...dashboard.overdue.tasks,
-      ...dashboard.today.tasks,
-      ...dashboard.upcoming.tasks,
-    ].filter((t) => !project || String(t.projectId) === project);
+    const tasks = dashboard.today.tasks.filter(t => !project || String(t.projectId) === project);
     for (const t of tasks.slice(0, 6)) queue.append(taskCard(t, true));
     if (!queue.childElementCount)
       queue.append(
         node(
           "p",
-          "Нет задач с ближайшим сроком. Все активные задачи доступны в разделе «Задачи».",
+          "На сегодня задач нет.",
           "empty-note",
         ),
       );
-    const waiting = node("section");
+    const waiting = node("details", undefined, "studio-details");
     waiting.id = "workspace-waiting";
+    waiting.open = waitingOpen;
     const rows = dashboard.waiting.filter(
       (item) => !project || String(item.projectId) === project,
     );
+    waiting.append(node("summary", "Ждём заказчика · " + rows.length));
     if (rows.some((m) => !m.viewed))
       group(
         waiting,
@@ -684,7 +663,7 @@
     ])
       $(id).addEventListener("change", loadTasks);
     $("task-new-button").addEventListener("click", newTask);
-    $("workspace-new-task").addEventListener("click", newTask);
+    $("workspace-new-task").addEventListener("click", () => newTask());
     $("workspace-new-project").addEventListener("click", () => {
       if (hooks.getUser()?.role !== "admin") return;
       hooks.selectTab("create-project");
